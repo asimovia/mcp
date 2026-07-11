@@ -105,6 +105,7 @@ export interface InvokeResult {
   status: number;
   content_type: string;
   body: unknown;
+  headers: Record<string, string>;
 }
 
 /**
@@ -116,7 +117,7 @@ export async function invokeAgentSkill(
   card: AgentCard,
   skillId: string,
   params: unknown,
-  opts: { signal?: AbortSignal } = {},
+  opts: { signal?: AbortSignal; headers?: Record<string, string> } = {},
 ): Promise<InvokeResult> {
   if (!card.url) {
     throw new MCPError(
@@ -129,7 +130,7 @@ export async function invokeAgentSkill(
   try {
     res = await fetch(target, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", ...(opts.headers ?? {}) },
       body: JSON.stringify({ params }),
       signal: opts.signal,
     });
@@ -141,11 +142,9 @@ export async function invokeAgentSkill(
   }
 
   if (res.status === 402) {
-    // 402 Payment Required — wallet / x402 handling lands in mcp-3. For now,
-    // surface a clear typed error so the caller doesn't silently drop it.
     throw new MCPError(
       "PAYMENT_REQUIRED",
-      `agent ${card.name ?? "?"} requires payment (HTTP 402); paid skill invocation lands in mcp-3`,
+      `agent ${card.name ?? "?"} still requires payment (HTTP 402) after x402 header`,
       { status: 402 },
     );
   }
@@ -169,5 +168,9 @@ export async function invokeAgentSkill(
   const body = ct.includes("application/json")
     ? await res.json()
     : await res.text();
-  return { status: res.status, content_type: ct, body };
+  const headers: Record<string, string> = {};
+  res.headers.forEach((v, k) => {
+    headers[k.toLowerCase()] = v;
+  });
+  return { status: res.status, content_type: ct, body, headers };
 }

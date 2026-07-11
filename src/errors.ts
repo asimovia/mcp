@@ -12,6 +12,7 @@ export type MCPErrorCode =
   | "UPSTREAM_ERROR"
   | "AGENT_UNREACHABLE"
   | "PAYMENT_REQUIRED"
+  | "PAYMENT_INVALID"
   | "INTERNAL";
 
 export class MCPError extends Error {

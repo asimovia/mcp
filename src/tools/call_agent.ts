@@ -1,10 +1,14 @@
 import { getAgentCard, getHubAgent, invokeAgentSkill } from "../clients/hub.js";
+import type { Env } from "../env.js";
 import { MCPError } from "../errors.js";
+import { getLedger } from "../x402/ledger.js";
+import { isFreeTier, issuePayment, isX402, readPricing } from "../x402/issuer.js";
+import { verifyReceipt } from "../x402/verify.js";
 
 export const callAgentTool = {
   name: "call_agent",
   description:
-    "Invoke a specific skill on a MeshKore agent. Resolves the agent's live URL via its A2A card (/.well-known/agent.json), then POSTs the params to the agent directly — MeshKore does not proxy skill calls. Paid skills currently return a PAYMENT_REQUIRED error (wallet handling ships in mcp-3).",
+    "Invoke a specific skill on a MeshKore agent. Resolves the agent's live URL via its A2A card (/.well-known/agent.json), then POSTs the params to the agent directly — MeshKore does not proxy skill calls. If the agent advertises paid pricing (x402), an X-Payment header is minted and the response receipt is verified before returning; free-tier agents bypass the gate.",
   inputSchema: {
     type: "object",
     properties: {
@@ -30,10 +34,20 @@ export const callAgentTool = {
 
 export async function runCallAgent(
   args: Record<string, unknown>,
+  env?: Env,
 ): Promise<{
   agent_id: string;
   skill: string;
   source: string;
+  payment?: {
+    scheme: string;
+    amount: string;
+    currency: string;
+    recipient: string;
+    nonce: string;
+    stub: boolean;
+    verified: boolean;
+  };
   result: unknown;
 }> {
   const agentId = args.agent_id;
@@ -47,8 +61,6 @@ export async function runCallAgent(
     throw new MCPError("BAD_INPUT", "call_agent: 'skill' is required");
   }
 
-  // Best-effort hub lookup for the live endpoint. Not fatal if it 404s — the
-  // card resolver falls back to the canonical meshkore.com/agent/<id> URL.
   let endpoint: string | undefined;
   let card_url: string | undefined;
   try {
@@ -61,8 +73,6 @@ export async function runCallAgent(
 
   const { card, source } = await getAgentCard(agentId, { endpoint, card_url });
 
-  // Confirm the skill is advertised (soft check — the router doesn't gate,
-  // but a helpful error beats a mystery 404 from the agent).
   const advertised = (card.skills ?? []).some((s) => s.id === skillId);
   if (!advertised && (card.skills ?? []).length > 0) {
     throw new MCPError(
@@ -72,11 +82,57 @@ export async function runCallAgent(
     );
   }
 
-  const result = await invokeAgentSkill(card, skillId, params);
+  const pricing = readPricing(card);
+  const headers: Record<string, string> = {};
+  let paymentInfo: Awaited<ReturnType<typeof issuePayment>> | undefined;
+
+  if (!isFreeTier(pricing) && isX402(pricing)) {
+    const ledger = getLedger(env?.X402_NONCES);
+    paymentInfo = await issuePayment({
+      pricing: pricing!,
+      ledger,
+      signerKey: env?.X402_SIGNER_KEY,
+    });
+    headers["x-payment"] = paymentInfo.header;
+  }
+
+  const result = await invokeAgentSkill(card, skillId, params, { headers });
+
+  let verified = false;
+  if (paymentInfo) {
+    const receipt = result.headers["x-payment-receipt"];
+    if (!receipt) {
+      throw new MCPError(
+        "PAYMENT_INVALID",
+        "agent accepted the call but returned no X-Payment-Receipt header",
+      );
+    }
+    const ledger = getLedger(env?.X402_NONCES);
+    await verifyReceipt({
+      raw: receipt,
+      ledger,
+      expectedNonce: paymentInfo.nonce,
+    });
+    verified = true;
+  }
+
   return {
     agent_id: agentId,
     skill: skillId,
     source,
+    ...(paymentInfo
+      ? {
+          payment: {
+            scheme: "x402",
+            amount: paymentInfo.amount,
+            currency: paymentInfo.currency,
+            recipient: paymentInfo.recipient,
+            nonce: paymentInfo.nonce,
+            stub: paymentInfo.stub,
+            verified,
+          },
+        }
+      : {}),
     result: {
       status: result.status,
       content_type: result.content_type,

@@ -6,3 +6,11 @@ compatibility_flags = ["nodejs_compat"]
 # Staging: no custom route yet. Deploys go to the default
 # *.workers.dev URL. mcp-4 wires the production route
 # `mcp.meshkore.com/*`.
+
+# x402 nonce ledger. Optional — if omitted, the issuer falls back to an
+# in-memory Map (per-worker-instance, non-durable) and logs stub settlement
+# instead of hitting a chain. Bind a real KV in prod once X402_SIGNER_KEY is
+# funded, then uncomment:
+# [[kv_namespaces]]
+# binding = "X402_NONCES"
+# id = "REPLACE_WITH_KV_ID"

@@ -5,6 +5,7 @@ import {
   type CallToolResult,
 } from "@modelcontextprotocol/sdk/types.js";
 
+import type { Env } from "./env.js";
 import { MCPError } from "./errors.js";
 import { callAgentTool, runCallAgent } from "./tools/call_agent.js";
 import { listSkillsTool, runListSkills } from "./tools/list_skills.js";
@@ -12,11 +13,11 @@ import { searchAgentsTool, runSearchAgents } from "./tools/search_agents.js";
 
 const TOOLS = [searchAgentsTool, callAgentTool, listSkillsTool];
 
-type ToolRunner = (args: Record<string, unknown>) => Promise<unknown>;
+type ToolRunner = (args: Record<string, unknown>, env?: Env) => Promise<unknown>;
 const RUNNERS: Record<string, ToolRunner> = {
-  search_agents: runSearchAgents,
-  call_agent: runCallAgent,
-  list_skills: runListSkills,
+  search_agents: (args) => runSearchAgents(args),
+  call_agent: (args, env) => runCallAgent(args, env),
+  list_skills: (args) => runListSkills(args),
 };
 
 export function buildServer(): Server {
@@ -40,7 +41,9 @@ export function buildServer(): Server {
       return toolError(new MCPError("NOT_FOUND", `unknown tool '${name}'`));
     }
     try {
-      const result = await runner((rawArgs ?? {}) as Record<string, unknown>);
+      const result = await runner(
+        (rawArgs ?? {}) as Record<string, unknown>,
+      );
       return {
         content: [
           {
@@ -77,7 +80,7 @@ function toolError(err: unknown): CallToolResult {
  * off-the-shelf client can list + call our tools. The full streamable
  * transport gets wired when we need server→client notifications.
  */
-export async function handleMcp(request: Request): Promise<Response> {
+export async function handleMcp(request: Request, env?: Env): Promise<Response> {
   if (request.method === "GET") {
     // Convenience: some inspectors probe with GET first.
     return Response.json({
@@ -134,6 +137,7 @@ export async function handleMcp(request: Request): Promise<Response> {
         try {
           const result = await runner(
             (params?.arguments ?? {}) as Record<string, unknown>,
+            env,
           );
           return jsonRpcOk(body.id, {
             content: [
