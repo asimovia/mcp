@@ -1,0 +1,8 @@
+name = "meshkore-mcp"
+main = "src/index.ts"
+compatibility_date = "2026-07-11"
+compatibility_flags = ["nodejs_compat"]
+
+# Staging: no custom route yet. Deploys go to the default
+# *.workers.dev URL. mcp-4 wires the production route
+# `mcp.meshkore.com/*`.
