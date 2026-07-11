@@ -3,9 +3,8 @@ main = "src/index.ts"
 compatibility_date = "2026-07-11"
 compatibility_flags = ["nodejs_compat"]
 
-# Staging: no custom route yet. Deploys go to the default
-# *.workers.dev URL. mcp-4 wires the production route
-# `mcp.meshkore.com/*`.
+# Default (staging) target: the *.workers.dev URL. Production route
+# `mcp.meshkore.com/*` is declared under [env.production] below.
 
 # x402 nonce ledger. Optional — if omitted, the issuer falls back to an
 # in-memory Map (per-worker-instance, non-durable) and logs stub settlement
@@ -14,3 +13,14 @@ compatibility_flags = ["nodejs_compat"]
 # [[kv_namespaces]]
 # binding = "X402_NONCES"
 # id = "REPLACE_WITH_KV_ID"
+
+# Production environment — DNS (mcp.meshkore.com CNAME) and the actual
+# `wrangler deploy --env production` are OPERATOR-GATED. Do not run them
+# from an agent turn; the operator triggers the live deploy manually once
+# the DNS record for mcp.meshkore.com is in place.
+[env.production]
+name = "meshkore-mcp"
+workers_dev = false
+routes = [
+  { pattern = "mcp.meshkore.com/*", zone_name = "meshkore.com" },
+]
