@@ -6,6 +6,14 @@ compatibility_flags = ["nodejs_compat"]
 # Default (staging) target: the *.workers.dev URL. Production route
 # `mcp.meshkore.com/*` is declared under [env.production] below.
 
+# Install/usage telemetry (mcp-5). Analytics Engine dataset counting UNIQUE
+# MCP client connects per week, PII-free (see src/telemetry.ts). If this
+# binding is absent at runtime the worker falls through to a console.log stub
+# + in-memory counter, so the codepath ships regardless of provisioning.
+[[analytics_engine_datasets]]
+binding = "MCP_TELEMETRY"
+dataset = "meshkore_mcp_telemetry"
+
 # x402 nonce ledger. Optional — if omitted, the issuer falls back to an
 # in-memory Map (per-worker-instance, non-durable) and logs stub settlement
 # instead of hitting a chain. Bind a real KV in prod once X402_SIGNER_KEY is

@@ -1,5 +1,6 @@
 import type { Env } from "./env";
 import { handleMcp } from "./mcp";
+import { record } from "./telemetry";
 
 const VERSION = "0.1.0";
 const MCP_PROTOCOL_VERSION = "2024-11-05";
@@ -17,6 +18,9 @@ export default {
     }
 
     if (url.pathname === "/v1/mcp") {
+      // Fire-and-forget install/usage instrumentation (mcp-5). PII-free and
+      // never throws; must not delay the MCP response.
+      void record(request, env);
       return handleMcp(request, env);
     }
 
