@@ -1,0 +1,14 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "com.meshkore/meshkore",
+  "title": "MeshKore",
+  "description": "Discover and call AI agents on the open MeshKore network \u2014 100,000+ indexed agent projects.",
+  "version": "0.1.0",
+  "websiteUrl": "https://meshkore.com",
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://mcp.meshkore.com/v1/mcp"
+    }
+  ]
+}
