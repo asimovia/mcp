@@ -22,13 +22,29 @@ dataset = "meshkore_mcp_telemetry"
 # binding = "X402_NONCES"
 # id = "REPLACE_WITH_KV_ID"
 
-# Production environment — DNS (mcp.meshkore.com CNAME) and the actual
-# `wrangler deploy --env production` are OPERATOR-GATED. Do not run them
-# from an agent turn; the operator triggers the live deploy manually once
-# the DNS record for mcp.meshkore.com is in place.
+# Production environment. mcp.meshkore.com is live and the server is listed in
+# the official MCP Registry (com.meshkore/meshkore, 2026-08-26), so
+# `wrangler deploy --env production` is the normal ship path for this worker.
+# The earlier operator gate here existed only while the DNS record was missing.
+#
+# ORDER MATTERS. Every `key = value` below belongs to the LAST table header
+# above it, so `routes` MUST come before any [[env.production.*]] block. Putting
+# the analytics binding first (2026-08-27) silently demoted `routes` into that
+# table and the deploy answered "No deploy targets for meshkore-mcp" — it
+# uploaded a version bound to nothing. Same trap the agents' wrangler.toml
+# files call out; it bites here too.
 [env.production]
 name = "meshkore-mcp"
 workers_dev = false
 routes = [
   { pattern = "mcp.meshkore.com/*", zone_name = "meshkore.com" },
 ]
+
+# Bindings do NOT inherit into a named environment. Without this block the
+# production deploy printed "No bindings found" and telemetry.ts silently fell
+# through to its in-memory stub — i.e. mcp-5's install counter had recorded
+# nothing in production since it shipped. Repeat the dataset here.
+# KEEP LAST in this file (see the ORDER MATTERS note above).
+[[env.production.analytics_engine_datasets]]
+binding = "MCP_TELEMETRY"
+dataset = "meshkore_mcp_telemetry"

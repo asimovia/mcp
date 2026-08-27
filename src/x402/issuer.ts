@@ -1,4 +1,20 @@
-import type { AgentCard } from "../clients/hub.js";
+/**
+ * DORMANT — not wired into `call_agent`, and it must stay that way until real
+ * settlement exists (mcp-8 chose "free tier + price disclosure"; see
+ * `.meshkore/roadmap/initiatives/mcp-execution-rail.md`).
+ *
+ * What this is: a nonce issuer over the replay ledger. What it is NOT: a
+ * payment system. It signs with HMAC-SHA256 over a SHARED SECRET, which is
+ * symmetric — an agent would need our key to check it, so it can never be
+ * third-party proof of payment. Real x402 moves USDC on Base through a
+ * facilitator; nothing here moves anything.
+ *
+ * `issuePayment` now REFUSES unless the caller passes `settlementEnabled` AND a
+ * signer key. The old code emitted `signature: "stub"` when the key was unset
+ * and logged "STUB: would settle…" — a production path that claimed to pay and
+ * did not. There is no stub path any more: it either really signs, or it throws.
+ */
+
 import { MCPError } from "../errors.js";
 import { getLedger, type NonceLedger } from "./ledger.js";
 
@@ -17,29 +33,14 @@ export interface IssuedPayment {
   currency: string;
   recipient: string;
   expiresAt: number;
-  stub: boolean;
+  signature: string;
 }
 
 const DEFAULT_TTL_MS = 5 * 60 * 1000;
 
-export function readPricing(card: AgentCard): X402Pricing | null {
-  const raw = card.pricing;
-  if (!raw || typeof raw !== "object") return null;
-  return raw as X402Pricing;
-}
-
-export function isFreeTier(pricing: X402Pricing | null): boolean {
-  if (!pricing) return true;
-  if (pricing.tier === "free") return true;
-  const amount = Number(pricing.amount ?? 0);
-  return Number.isFinite(amount) && amount === 0;
-}
-
-export function isX402(pricing: X402Pricing | null): boolean {
-  if (!pricing) return false;
-  if (pricing.scheme && pricing.scheme !== "x402") return false;
-  return typeof pricing.amount !== "undefined" && !!pricing.recipient;
-}
+// Pricing parsing lives in ./pricing.ts and FAILS CLOSED. It used to live here
+// and failed open: `Number(undefined ?? 0) === 0` classified Tweetsmith — an
+// array of lamport tiers — as free.
 
 function randomNonce(): string {
   const bytes = new Uint8Array(16);
@@ -66,6 +67,8 @@ export async function issuePayment(opts: {
   pricing: X402Pricing;
   ledger: NonceLedger;
   signerKey?: string;
+  /** Explicit opt-in. Without it this throws — there is no silent stub. */
+  settlementEnabled?: boolean;
   now?: number;
   ttlMs?: number;
 }): Promise<IssuedPayment> {
@@ -84,17 +87,15 @@ export async function issuePayment(opts: {
   const nonce = randomNonce();
   const payload = JSON.stringify({ nonce, amount, currency, recipient, expiresAt });
 
-  let signature: string;
-  let stub = false;
-  if (signerKey) {
-    signature = await sign(signerKey, payload);
-  } else {
-    signature = "stub";
-    stub = true;
-    console.log(
-      `STUB: would settle x402 payment ${amount} ${currency} to ${recipient} (nonce=${nonce})`,
+  if (!signerKey) {
+    throw new MCPError(
+      "PAYMENT_INVALID",
+      "refusing to mint an X-Payment header with no signer key. The old code " +
+        "emitted signature:'stub' here and logged 'would settle', which meant " +
+        "every production 'payment' was a no-op that presented as real.",
     );
   }
+  const signature = await sign(signerKey, payload);
 
   await ledger.put(nonce, {
     amount,
@@ -112,11 +113,10 @@ export async function issuePayment(opts: {
     recipient,
     expiresAt,
     signature,
-    stub,
   };
   const header = btoa(JSON.stringify(headerObj));
 
-  return { header, nonce, amount, currency, recipient, expiresAt, stub };
+  return { header, nonce, amount, currency, recipient, expiresAt, signature };
 }
 
 export { getLedger };

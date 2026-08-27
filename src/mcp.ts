@@ -10,13 +10,19 @@ import { MCPError } from "./errors.js";
 import { callAgentTool, runCallAgent } from "./tools/call_agent.js";
 import { listSkillsTool, runListSkills } from "./tools/list_skills.js";
 import { searchAgentsTool, runSearchAgents } from "./tools/search_agents.js";
+import { callerId } from "./caller.js";
 
 const TOOLS = [searchAgentsTool, callAgentTool, listSkillsTool];
 
-type ToolRunner = (args: Record<string, unknown>, env?: Env) => Promise<unknown>;
+type ToolCtx = { callerId?: string };
+type ToolRunner = (
+  args: Record<string, unknown>,
+  env?: Env,
+  ctx?: ToolCtx,
+) => Promise<unknown>;
 const RUNNERS: Record<string, ToolRunner> = {
   search_agents: (args) => runSearchAgents(args),
-  call_agent: (args, env) => runCallAgent(args, env),
+  call_agent: (args, env, ctx) => runCallAgent(args, env, ctx),
   list_skills: (args) => runListSkills(args),
 };
 
@@ -138,6 +144,7 @@ export async function handleMcp(request: Request, env?: Env): Promise<Response> 
           const result = await runner(
             (params?.arguments ?? {}) as Record<string, unknown>,
             env,
+            { callerId: await callerId(request) },
           );
           return jsonRpcOk(body.id, {
             content: [

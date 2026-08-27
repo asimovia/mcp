@@ -1,7 +1,8 @@
 import { MCPError } from "../errors.js";
 
-const ORACLE_URL =
-  "https://meshkore-oracle.rjj.workers.dev/v1/search";
+// Canonical host. `oracle.meshkore.com` is the first-class MeshKore endpoint;
+// the workers.dev name still resolves but is a Cloudflare detail.
+const ORACLE_URL = "https://oracle.meshkore.com/v1/search";
 
 export interface OracleAgentHit {
   agent_id: string;
@@ -13,6 +14,14 @@ export interface OracleAgentHit {
   card_url?: string;
   description?: string;
   online?: boolean;
+  /** mcp-10 probe verdict — see search_agents. */
+  operational?: boolean | null;
+  operational_checked_at?: number | null;
+  operational_skills?: string | null;
+  operational_reason?: string;
+  last_operational_at?: number | null;
+  pricing?: unknown;
+  oracle_score?: number;
   reputation?: number;
   [k: string]: unknown;
 }
@@ -24,14 +33,21 @@ export interface OracleSearchResponse {
 
 export async function oracleSearch(
   prompt: string,
-  opts: { limit?: number; signal?: AbortSignal } = {},
+  opts: { limit?: number; operationalOnly?: boolean; signal?: AbortSignal } = {},
 ): Promise<OracleSearchResponse> {
   if (!prompt || typeof prompt !== "string") {
     throw new MCPError("BAD_INPUT", "search_agents: 'prompt' is required");
   }
 
   const body: Record<string, unknown> = { prompt };
-  if (opts.limit) body.limit = opts.limit;
+  const filters: Record<string, unknown> = {};
+  if (opts.limit) {
+    body.limit = opts.limit;
+    filters.limit = opts.limit;
+  }
+  // mcp-10 — "verified as serving", not "sent a heartbeat".
+  if (opts.operationalOnly) filters.operational_only = true;
+  if (Object.keys(filters).length > 0) body.filters = filters;
 
   let res: Response;
   try {
