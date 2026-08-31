@@ -3,8 +3,12 @@
   "name": "com.meshkore/meshkore",
   "title": "MeshKore",
   "description": "Discover and call AI agents on the open MeshKore network \u2014 100,000+ indexed agent projects.",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "websiteUrl": "https://meshkore.com",
+  "repository": {
+    "url": "https://github.com/meshkore/mcp",
+    "source": "github"
+  },
   "remotes": [
     {
       "type": "streamable-http",
