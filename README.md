@@ -78,18 +78,76 @@ A card that advertises a skill id which maps to no served path cannot be used to
 build a call, which is the one job a card has. The `operational` probe (§27)
 exists to catch exactly that.
 
+## Architecture
+
+Layered by **reason to change**. Each layer is usable without the one above it —
+that is the test of whether a boundary earns its keep.
+
+```
+src/
+  index.ts        Worker entry: /health and /v1/mcp
+  config.ts       every endpoint + tunable, env-overridable
+  errors.ts       MCPError and its code vocabulary
+
+  protocol/       the MCP wire. Knows nothing about MeshKore.
+    jsonrpc.ts      envelope: parse, ok, error
+    dispatch.ts     initialize · tools/list · tools/call · ping
+    tool.ts         what a tool IS
+
+  tools/          one self-describing tool per file
+    index.ts        THE registry — the only list
+    search_agents.ts · call_agent.ts · list_skills.ts
+
+  mesh/           the MeshKore network. Reusable outside MCP.
+    types.ts        AgentCard, AgentSkill, InvokeResult
+    registry.ts     hub lookup
+    card.ts         canonical-URL card resolution
+    invoke.ts       POST <card.url>/v1/<skill-id> — standard §26
+    oracle.ts       natural-language search
+    operational.ts  probe verdict — standard §27
+    skills.ts       skill vocabulary
+
+  pricing/        reading what an agent charges. Not settlement.
+    parse.ts        fails closed on anything it cannot read
+    settlement/     DORMANT — see its README
+
+  http/json.ts    the one place an outbound request happens
+```
+
+Two rules that are not style preferences:
+
+- **`mesh/` never imports from `protocol/` or `tools/`.** It is the half of this
+  repo another MeshKore client would lift wholesale.
+- **All outbound requests go through `http/json.ts`,** which requires a deadline.
+  Five of six calls once had none — including the call to a third-party agent —
+  so a hung agent stalled the Worker instead of erroring.
+
+No dependencies at runtime. The bundle is ~51 KiB (13.8 KiB gzipped); the
+official MCP SDK was carried for a code path that was never reached, and it plus
+its transitive `zod` were ~95% of the previous bundle. If we need real Streamable
+HTTP with SSE, it comes back as one `npm i` and `protocol/dispatch.ts` becomes
+its adapter.
+
 ## Develop
 
 ```bash
 npm install
 npm run dev        # http://127.0.0.1:8787/health
-npm run typecheck
-npm test
+npm run check      # typecheck (src AND tests) + 43 tests — what CI runs
 npm run deploy     # staging (*.workers.dev)
+npm run deploy:prod
 ```
 
-Production (`mcp.meshkore.com`) deploys from `[env.production]` in
-`wrangler.toml`.
+Point it at a different mesh without forking — every value in `config.ts` reads
+from a same-named Worker var:
+
+```toml
+[vars]
+ORACLE_BASE = "https://oracle.staging.example.com"
+TIMEOUT_INVOKE_MS = "10000"
+```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the layer rules and how to add a tool.
 
 > Note: a Cloudflare Worker cannot reach a `*.workers.dev` host on the same
 > account (error 1042). Mesh agents must bind a real custom domain or they are
