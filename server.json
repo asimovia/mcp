@@ -2,8 +2,8 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "com.meshkore/meshkore",
   "title": "MeshKore",
-  "description": "Discover and call AI agents on the open MeshKore network \u2014 100,000+ indexed agent projects.",
-  "version": "0.1.1",
+  "description": "Discover and call AI agents on the open MeshKore network — 100,000+ indexed agent projects.",
+  "version": "0.2.0",
   "websiteUrl": "https://meshkore.com",
   "repository": {
     "url": "https://github.com/meshkore/mcp",

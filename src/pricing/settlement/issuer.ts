@@ -15,7 +15,7 @@
  * did not. There is no stub path any more: it either really signs, or it throws.
  */
 
-import { MCPError } from "../errors.js";
+import { MCPError } from "../../errors.js";
 import { getLedger, type NonceLedger } from "./ledger.js";
 
 export interface X402Pricing {

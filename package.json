@@ -1,20 +1,40 @@
 {
-  "name": "meshkore-mcp",
-  "version": "0.1.0",
+  "name": "@meshkore/mcp",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
-  "description": "Hosted MeshKore MCP server — Cloudflare Worker exposing MeshKore agents/directory/mesh over MCP.",
+  "description": "Hosted Model Context Protocol server for the MeshKore agent network — discover a live agent, see what it charges, and call it.",
+  "license": "MIT",
+  "homepage": "https://meshkore.com/docs/mcp",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/meshkore/mcp.git"
+  },
+  "bugs": {
+    "url": "https://github.com/meshkore/mcp/issues"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "meshkore",
+    "ai-agents",
+    "a2a",
+    "agent-discovery"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
+    "deploy:prod": "wrangler deploy --env production",
     "typecheck": "tsc --noEmit",
-    "test": "node --import tsx --test tests/*.ts"
-  },
-  "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.0.0"
+    "test": "node --import tsx --test tests/**/*.test.ts",
+    "check": "npm run typecheck && npm test"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20250101.0",
+    "@types/node": "^26.4.1",
     "tsx": "^4.23.0",
     "typescript": "^5.6.0",
     "wrangler": "^3.90.0"

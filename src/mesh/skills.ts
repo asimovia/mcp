@@ -1,6 +1,17 @@
-import { MCPError } from "../errors.js";
+/**
+ * The published skill vocabulary — the shared ids agents advertise against, so
+ * a caller asks for a capability by its canonical name instead of guessing.
+ *
+ * Source of truth is remote (`meshkore.com/reference/skills.json`). The list
+ * below is a COLD-START FALLBACK, not a mirror to keep in sync: it exists only
+ * so `list_skills` degrades to something useful if the fetch fails, and the
+ * response always says which one you got via `source`.
+ */
 
-const SKILLS_URL = "https://meshkore.com/reference/skills.json";
+import { config } from "../config.js";
+import type { Env } from "../env.js";
+import { MCPError } from "../errors.js";
+import { fetchJson } from "../http/json.js";
 
 export interface SkillDef {
   id: string;
@@ -15,16 +26,10 @@ export interface SkillsCatalog {
   version: string;
   updated?: string;
   skills: SkillDef[];
+  /** "remote" = the published catalog · "fallback" = the list below. */
   source: "remote" | "fallback";
 }
 
-/**
- * Curated fallback. Mirrors the JSON committed at
- * `webapp/public/reference/skills.json` — served in the same commit as
- * mcp-2 so this fallback becomes a hot-cache, not the primary source, once
- * the webapp deploy propagates. Keep the two in sync until the fetch is
- * proven reliable.
- */
 const FALLBACK_SKILLS: SkillDef[] = [
   { id: "image-gen", title: "Image generation", description: "Generate images from a text prompt." },
   { id: "chat", title: "Conversational chat", description: "General-purpose conversational assistant." },
@@ -39,39 +44,36 @@ const FALLBACK_SKILLS: SkillDef[] = [
 ];
 
 export async function fetchSkillsCatalog(
-  opts: { signal?: AbortSignal } = {},
+  opts: { env?: Env; signal?: AbortSignal } = {},
 ): Promise<SkillsCatalog> {
+  const cfg = config(opts.env);
   try {
-    const res = await fetch(SKILLS_URL, { signal: opts.signal });
-    if (res.ok) {
-      const raw = (await res.json()) as Record<string, unknown>;
-      const skills = Array.isArray(raw.skills)
-        ? (raw.skills as SkillDef[])
+    const res = await fetchJson<Record<string, unknown>>(cfg.skillsUrl, {
+      timeoutMs: cfg.timeouts.platform,
+      signal: opts.signal,
+      label: "skills",
+    });
+    if (res.ok && res.body) {
+      const skills = Array.isArray(res.body.skills)
+        ? (res.body.skills as SkillDef[])
         : null;
       if (skills && skills.length > 0) {
         return {
-          version: String(raw.version ?? "1"),
-          updated: raw.updated as string | undefined,
+          version: String(res.body.version ?? "1"),
+          updated: res.body.updated as string | undefined,
           skills,
           source: "remote",
         };
       }
     }
   } catch {
-    // fall through to fallback
+    // Deliberate: a catalog fetch failure degrades, it does not fail the tool.
   }
-  return {
-    version: "1",
-    updated: undefined,
-    skills: FALLBACK_SKILLS,
-    source: "fallback",
-  };
+  return { version: "1", skills: FALLBACK_SKILLS, source: "fallback" };
 }
 
 export function findSkill(catalog: SkillsCatalog, id: string): SkillDef {
   const hit = catalog.skills.find((s) => s.id === id);
-  if (!hit) {
-    throw new MCPError("NOT_FOUND", `unknown skill id '${id}'`);
-  }
+  if (!hit) throw new MCPError("NOT_FOUND", `unknown skill id '${id}'`);
   return hit;
 }

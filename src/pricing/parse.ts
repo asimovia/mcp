@@ -15,7 +15,7 @@
  * unreadable price.
  */
 
-import type { AgentCard } from "../clients/hub.js";
+import type { AgentCard } from "../mesh/types.js";
 
 export interface PriceTier {
   /** Tier/model label as published ("mini", "flux-dev", …). */

@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# A public server listed in the official MCP Registry should be able to show
+# that its own contract is checked on every commit.
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - run: npm ci
+
+      # Typecheck covers src/ AND tests/ — the tests are the contract, so
+      # leaving them unchecked was a real gap (see mcp-excellence audit).
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Test
+        run: npm test
+
+      # The bundle is the product. A dependency that quietly reintroduces
+      # ~600 KiB of unused weight should fail here, not in production.
+      - name: Build and check bundle size
+        run: |
+          npx wrangler deploy --env production --dry-run --outdir /tmp/dist
+          SIZE=$(wc -c < /tmp/dist/index.js)
+          echo "bundle: $SIZE bytes"
+          if [ "$SIZE" -gt 200000 ]; then
+            echo "::error::bundle grew past 200 KiB ($SIZE bytes) — check for an unused dependency"
+            exit 1
+          fi

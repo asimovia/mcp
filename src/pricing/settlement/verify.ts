@@ -12,7 +12,7 @@
  * describe it as the latter.
  */
 
-import { MCPError } from "../errors.js";
+import { MCPError } from "../../errors.js";
 import type { NonceLedger } from "./ledger.js";
 
 export interface Receipt {

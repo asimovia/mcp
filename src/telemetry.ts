@@ -1,4 +1,4 @@
-import type { Env } from "./env";
+import type { Env } from "./env.js";
 
 /**
  * Install/usage instrumentation (mcp-5).
