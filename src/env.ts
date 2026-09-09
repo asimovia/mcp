@@ -29,6 +29,13 @@ export interface Env {
   MCP_TELEMETRY?: AnalyticsEngineDataset;
 
   /**
+   * Ownership proof for the Glama connector listing. When set, `/.well-known/
+   * glama.json` serves it; when unset that route 404s, which is the correct
+   * answer for a fork — a claim token belongs to whoever operates the origin.
+   */
+  GLAMA_CLAIM?: string;
+
+  /**
    * Replay-nonce ledger for the DORMANT settlement scaffolding
    * (pricing/settlement/). Nothing in the live path reads it.
    */
