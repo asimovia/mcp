@@ -8,10 +8,10 @@
   "homepage": "https://meshkore.com/docs/mcp",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/meshkore/mcp.git"
+    "url": "git+https://github.com/asimovia/mcp.git"
   },
   "bugs": {
-    "url": "https://github.com/meshkore/mcp/issues"
+    "url": "https://github.com/asimovia/mcp/issues"
   },
   "keywords": [
     "mcp",

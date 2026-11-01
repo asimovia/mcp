@@ -6,7 +6,7 @@
   "version": "0.2.0",
   "websiteUrl": "https://meshkore.com",
   "repository": {
-    "url": "https://github.com/meshkore/mcp",
+    "url": "https://github.com/asimovia/mcp",
     "source": "github"
   },
   "remotes": [
