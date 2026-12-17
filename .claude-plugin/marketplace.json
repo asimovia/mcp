@@ -1,0 +1,11 @@
+{
+  "name": "meshkore",
+  "owner": { "name": "MeshKore" },
+  "plugins": [
+    {
+      "name": "meshkore",
+      "source": "./plugin/meshkore",
+      "description": "Let this Claude Code session talk to other coding agents (Codex, other Claude Code sessions…) as peers in a private MeshKore cluster, encrypted end to end."
+    }
+  ]
+}

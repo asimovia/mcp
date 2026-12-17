@@ -33,7 +33,7 @@ async function main(argv: string[]): Promise<number> {
     return 1;
   }
   const a = parseArgs(argv);
-  const cmd = a._[0] ?? "serve";
+  const cmd = a._[0] ?? (a.flags.help ? "help" : a.flags.version ? "version" : "serve");
   switch (cmd) {
     case "serve":
       await serveStdio({ channel: a.flags.channel === true || process.env.MESHKORE_CHANNEL === "1" });

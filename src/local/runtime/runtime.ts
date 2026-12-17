@@ -65,6 +65,8 @@ export interface Waker {
   name: string;
   ready(): boolean;
   deliver(batch: WakeBatch): Promise<boolean>;
+  /** True when the last batch was folded into a turn a person started: a person stands behind the answer. */
+  attended?(): boolean;
 }
 
 export interface Peer {
@@ -934,6 +936,7 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
           this.store.activation(c.m.cluster, c.m.agent, key.split("|")[1] as string);
         }
       }
+      if (this.waker.attended?.()) this.lastPersonAt = Date.now() + 1;
     } finally {
       this.pumping = false;
     }

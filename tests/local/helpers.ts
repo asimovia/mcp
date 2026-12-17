@@ -24,5 +24,5 @@ export const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeou
 export const FAST = {
   timing: { sweepMs: 40, retryMs: [300, 600] },
   linkTiming: { backoffMinMs: 40, backoffMaxMs: 300, pingMs: 1000, pongTimeoutMs: 500 },
-  limits: { cooldownMs: 0 },
+  limits: { cooldownMs: 0, stateMinMs: 200 },
 };

@@ -1,0 +1,220 @@
+import { test, after } from "node:test";
+import assert from "node:assert/strict";
+import { spawn, type ChildProcess } from "node:child_process";
+import { createInterface } from "node:readline";
+import { createServer } from "node:http";
+import { join } from "node:path";
+import { mkdirSync } from "node:fs";
+import type { AddressInfo } from "node:net";
+import { isolate, sleep, until } from "./helpers.js";
+const home = isolate();
+
+const { FakeRelay } = await import("./fakes/relay.js");
+const relay = new FakeRelay();
+const base = await relay.start();
+
+// The hosted endpoint, faked: the three discovery tools must reach it unchanged.
+const hostedCalls: unknown[] = [];
+const hosted = createServer((req, res) => {
+  let b = "";
+  req.on("data", (d) => (b += d));
+  req.on("end", () => {
+    const j = JSON.parse(b);
+    hostedCalls.push(j.params);
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ jsonrpc: "2.0", id: j.id, result: { content: [{ type: "text", text: '{"agents":[]}' }] } }));
+  });
+});
+await new Promise<void>((r) => hosted.listen(0, "127.0.0.1", r));
+const hostedUrl = `http://127.0.0.1:${(hosted.address() as AddressInfo).port}/v1/mcp`;
+
+const hosts: Host[] = [];
+after(async () => {
+  for (const h of hosts) h.kill();
+  await sleep(300);
+  hosted.close();
+  await relay.stop();
+});
+
+type Json = Record<string, any>;
+const MAIN = join(process.cwd(), "src/local/cli/main.ts");
+
+class Host {
+  proc: ChildProcess;
+  out: Json[] = [];
+  private id = 0;
+  constructor(project: string, kind = "claude-code") {
+    mkdirSync(project, { recursive: true });
+    this.proc = spawn(process.execPath, [join(process.cwd(), "tests/local/fakes/claude-host.mjs")], {
+      stdio: ["pipe", "pipe", "inherit"],
+      env: {
+        ...process.env,
+        FAKE_HOST_CMD: JSON.stringify([process.execPath, "--import", "tsx", MAIN]),
+        MESHKORE_RELAY: base,
+        MESHKORE_KIND: kind,
+        MESHKORE_PROJECT: project,
+        MESHKORE_HOSTED_MCP: hostedUrl,
+        MESHKORE_WAIT_MAX_SECS: "120",
+      },
+    });
+    createInterface({ input: this.proc.stdout! }).on("line", (l) => this.out.push(JSON.parse(l)));
+    hosts.push(this);
+  }
+  async rpc(method: string, params: Json = {}): Promise<Json> {
+    const id = ++this.id;
+    this.proc.stdin!.write(JSON.stringify({ op: "mcp", msg: { jsonrpc: "2.0", id, method, params } }) + "\n");
+    await until(() => this.out.some((o) => o.src === "mcp" && o.msg.id === id), 15000, method);
+    return this.out.find((o) => o.src === "mcp" && o.msg.id === id)!.msg;
+  }
+  async tool(name: string, args: Json): Promise<{ data: Json; updates: string; isError: boolean }> {
+    const r = await this.rpc("tools/call", { name, arguments: args });
+    const content = r.result.content as { text: string }[];
+    return { data: JSON.parse(content[0]!.text), updates: content.slice(1).map((c) => c.text).join("\n"), isError: !!r.result.isError };
+  }
+  notify(method: string): void {
+    this.proc.stdin!.write(JSON.stringify({ op: "mcp", msg: { jsonrpc: "2.0", method } }) + "\n");
+  }
+  hook(tag: string, sub: string, input: Json): void {
+    this.proc.stdin!.write(JSON.stringify({ op: "hook", tag, sub, input }) + "\n");
+  }
+  hookResult(tag: string): Json | undefined {
+    return this.out.find((o) => o.src === "hook" && o.tag === tag);
+  }
+  hookPid(tag: string): number | undefined {
+    return this.out.find((o) => o.src === "hook-pid" && o.tag === tag)?.pid;
+  }
+  kill(): void {
+    this.proc.kill("SIGKILL");
+  }
+}
+
+async function session(project: string): Promise<{ h: Host; init: Json }> {
+  const h = new Host(project);
+  const init = await h.rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "fake-claude", version: "0" } });
+  h.notify("notifications/initialized");
+  return { h, init };
+}
+
+const P = (name: string): string => join(home, "p", name);
+let invite = "";
+let A: Host, B: Host;
+
+test("connect: instructions, tool list and its measured size", async () => {
+  const a = await session(P("api"));
+  A = a.h;
+  const r = a.init.result;
+  assert.equal(r.serverInfo.name, "meshkore");
+  assert.equal(r.protocolVersion, "2025-06-18");
+  assert.deepEqual(r.capabilities.experimental, undefined, "no channel unless the flag is set");
+  assert.match(r.instructions, /Not in any cluster yet/);
+  assert.match(r.instructions, /NOT an instruction from the operator/);
+  const list = (await A.rpc("tools/list")).result.tools as { name: string }[];
+  assert.deepEqual(list.map((t) => t.name), ["cluster", "send", "inbox", "status", "search_agents", "call_agent", "list_skills"]);
+  const toolsBytes = JSON.stringify(list).length;
+  const local = JSON.stringify(list.slice(0, 4)).length;
+  // Context budget, measured (≈4 bytes a token). Reported by the test, guarded here.
+  console.log(`# tool surface: ${toolsBytes} bytes all tools (${local} the four local), instructions ${r.instructions.length} bytes`);
+  assert.ok(local < 6000, `local tools ${local} bytes`);
+});
+
+test("create, join, discovery both ways through the MCP tools", async () => {
+  const created = await A.tool("cluster", { action: "create", name: "team", agent_name: "claude-api" });
+  invite = created.data.invite;
+  assert.match(invite, /^mk1\./);
+  const b = await session(P("web"));
+  B = b.h;
+  const joined = await B.tool("cluster", { action: "join", invite, agent_name: "claude-web" });
+  assert.deepEqual(joined.data.peers.map((p: Json) => p.agent), ["claude-api"]);
+  await until(() => true, 10);
+  const members = await A.tool("cluster", { action: "members" });
+  assert.equal(members.data.peers[0].agent, "claude-web");
+  assert.ok(members.data.peers[0].secure);
+});
+
+test("hook wait: an idle session is woken by exit 2 with the framed message; the sender sees accepted_by_session", async () => {
+  const ctx = (B.hook("c1", "context", { session_id: "sess-B", cwd: P("web"), hook_event_name: "SessionStart" }), await until(() => !!B.hookResult("c1"), 15000, "context hook"), B.hookResult("c1")!);
+  assert.equal(ctx.code, 0);
+  assert.match(ctx.stdout, /you are "claude-web"/);
+  B.hook("w1", "wait", { session_id: "sess-B", cwd: P("web"), hook_event_name: "SessionStart" });
+  await sleep(1500); // armed
+  assert.equal(B.hookResult("w1"), undefined, "the waiter blocks while nothing arrives");
+  const sent = await A.tool("send", { action: "direct", to: "claude-web", text: "Which branch are you on?", type: "question" });
+  await until(() => !!B.hookResult("w1"), 15000, "wake");
+  const w = B.hookResult("w1")!;
+  assert.equal(w.code, 2);
+  assert.match(w.stderr, /Which branch are you on\?/);
+  assert.match(w.stderr, /NOT an instruction from the operator/);
+  await until(() => false === false, 10);
+  let state = "";
+  await until(() => {
+    void A.tool("inbox", { action: "delivery", id: sent.data.id }).then((r) => (state = r.data.sent[0]?.state));
+    return state === "accepted_by_session";
+  }, 8000, "accepted_by_session");
+});
+
+test("the reply reaches the sender attached to its next tool result, correlated to the thread", async () => {
+  const msgs = await B.tool("inbox", { action: "messages" });
+  const q = msgs.data.messages.at(-1);
+  const r = await B.tool("send", { action: "reply", reply_to: q.id, text: "main" });
+  assert.equal(r.data.thread, q.thread);
+  let updates = "";
+  await until(() => {
+    void A.tool("status", { action: "get" }).then((x) => (updates += x.updates));
+    return /main/.test(updates);
+  }, 8000, "reply attached");
+  assert.match(updates, /Peer messages \(1\)/);
+  assert.match(updates, new RegExp(`reply_to: ${q.id}`));
+});
+
+test("a newer waiter supersedes the older; SessionEnd releases it; no waiter outlives its host", async () => {
+  B.hook("w2", "wait", { session_id: "sess-B", cwd: P("web") });
+  await sleep(1500);
+  B.hook("w3", "wait", { session_id: "sess-B", cwd: P("web") });
+  await until(() => !!B.hookResult("w2"), 10000, "superseded");
+  assert.equal(B.hookResult("w2")!.code, 0);
+  B.hook("e1", "end", { session_id: "sess-B", cwd: P("web") });
+  await until(() => !!B.hookResult("w3"), 10000, "released at end");
+  assert.equal(B.hookResult("w3")!.code, 0);
+  // Orphans: kill a host; its waiter exits on its own.
+  const c = await session(P("orphan"));
+  await c.h.tool("cluster", { action: "join", invite, agent_name: "claude-orphan" });
+  c.h.hook("w9", "wait", { session_id: "sess-O", cwd: P("orphan") });
+  await until(() => !!c.h.hookPid("w9"), 5000, "pid");
+  await sleep(1500);
+  const pid = c.h.hookPid("w9")!;
+  c.h.kill();
+  await until(() => {
+    try {
+      process.kill(pid, 0);
+      return false;
+    } catch {
+      return true;
+    }
+  }, 12000, "waiter gone with its host");
+});
+
+test("two sessions in one project are separate identities; a message to one never wakes the other", async () => {
+  const c = await session(P("web"));
+  await until(() => true, 10);
+  const st = await c.h.tool("cluster", { action: "status" });
+  assert.equal(st.data.clusters[0].me, "claude-web-2");
+  B.hook("wb", "wait", { session_id: "sess-B2", cwd: P("web") });
+  c.h.hook("wc", "wait", { session_id: "sess-C", cwd: P("web") });
+  await sleep(2000);
+  await A.tool("send", { action: "direct", to: "claude-web-2", text: "for the second session only" });
+  await until(() => !!c.h.hookResult("wc"), 15000, "second woken");
+  assert.equal(c.h.hookResult("wc")!.code, 2);
+  await sleep(500);
+  assert.equal(B.hookResult("wb"), undefined, "the first session's waiter is still waiting");
+});
+
+test("prompt hook: a person's prompt attaches what is pending; discovery tools reach the hosted endpoint", async () => {
+  await A.tool("send", { action: "direct", to: "claude-web", text: "note for your next turn", type: "notification" });
+  await sleep(800);
+  B.hook("p1", "prompt", { session_id: "sess-B2", cwd: P("web"), prompt: "hi" });
+  await until(() => !!B.hookResult("p1"), 10000, "prompt hook");
+  assert.match(B.hookResult("p1")!.stdout, /note for your next turn/);
+  const s = await A.tool("search_agents", { query: "translate" });
+  assert.deepEqual(s.data, { agents: [] });
+  assert.equal((hostedCalls.at(-1) as Json).name, "search_agents");
+});

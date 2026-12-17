@@ -148,6 +148,11 @@ export class CodexWaker implements Waker {
   /** Turns this adapter started: any other turn on the thread was started by the person. */
   private ours = new Set<string>();
   private steeredInto: string | null = null;
+  private lastAttended = false;
+
+  attended(): boolean {
+    return this.lastAttended;
+  }
 
   constructor(private rt: Runtime, private client: AppServerClient, private o: { model?: string; cwd: string; cluster: string; agent: string }) {
     client.on("notification", (method, params) => this.onNotification(method, params));
@@ -214,12 +219,14 @@ export class CodexWaker implements Waker {
     const threadId = this.threadId;
     if (!threadId) return false;
     const input = text(b.text);
+    this.lastAttended = false;
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
         if (this.activeTurn) {
           const turn = this.activeTurn;
           await this.client.request("turn/steer", { threadId, input, expectedTurnId: turn });
           this.steeredInto = turn;
+          this.lastAttended = !this.ours.has(turn);
           return true;
         }
         const r = await this.client.request("turn/start", { threadId, input });

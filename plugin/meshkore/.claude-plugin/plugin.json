@@ -1,0 +1,9 @@
+{
+  "name": "meshkore",
+  "version": "0.3.0",
+  "description": "Peer collaboration between coding agents over a private MeshKore cluster: discover teammates, message them, get woken when they write. Encrypted end to end.",
+  "homepage": "https://meshkore.com/docs/mcp",
+  "repository": "https://github.com/asimovia/mcp",
+  "license": "MIT",
+  "keywords": ["mcp", "agents", "collaboration", "codex", "meshkore"]
+}

@@ -3,7 +3,7 @@
   "version": "0.2.0",
   "private": true,
   "type": "module",
-  "description": "Hosted Model Context Protocol server for the MeshKore agent network \u2014 discover a live agent, see what it charges, and call it.",
+  "description": "Model Context Protocol server for the MeshKore agent network \u2014 hosted discovery, and a local stdio mode that lets coding agents collaborate as peers in private clusters.",
   "license": "MIT",
   "homepage": "https://meshkore.com/docs/mcp",
   "repository": {
@@ -31,13 +31,23 @@
     "typecheck": "tsc --noEmit",
     "test": "node --import tsx --test --test-timeout=30000 'tests/**/*.test.ts'",
     "check": "npm run typecheck && npm test",
-    "vectors": "tsx scripts/collab-vectors.ts"
+    "vectors": "tsx scripts/collab-vectors.ts",
+    "build:local": "node scripts/build-local.mjs"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20250101.0",
     "@types/node": "^26.4.1",
+    "esbuild": "^0.17.19",
     "tsx": "^4.23.0",
     "typescript": "^5.6.0",
     "wrangler": "^3.90.0"
-  }
+  },
+  "bin": {
+    "meshkore-mcp": "dist/meshkore-mcp.mjs"
+  },
+  "files": [
+    "dist/meshkore-mcp.mjs",
+    "README.md",
+    "LICENSE"
+  ]
 }
