@@ -192,7 +192,7 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
   // ───────────────────────── lifecycle ─────────────────────────
 
   /** Register this process, take its identities and dial their clusters. */
-  start(controlSocket = ""): void {
+  start(controlSocket = "", role = "mcp"): void {
     this.store.registerRuntime({
       instance: this.instance,
       pid: process.pid,
@@ -201,7 +201,7 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
       kind: this.kind,
       socket: controlSocket,
       session_id: null,
-      waiter: 0,
+      role,
       started_at: Date.now(),
     });
     const rows = this.store.memberships(this.project, this.kind);

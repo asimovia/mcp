@@ -1,0 +1,279 @@
+/**
+ * Codex adapter (AC-15): a launcher that owns a `codex app-server` on a unix
+ * socket in the state directory (WebSocket over the socket, measured in the
+ * AC-2 spike), keeps one thread per (identity, cluster, project), and starts
+ * turns in it when a peer's message may wake the session: `turn/steer` while a
+ * turn runs, `turn/start` otherwise, with the two measured `-32600` cases
+ * handled. The person's own interface attaches to the same server with
+ * `codex --remote`. This adapter never answers an approval request: those
+ * stay with the person.
+ */
+
+import { spawn, type ChildProcess } from "node:child_process";
+import { existsSync, rmSync } from "node:fs";
+import { EventEmitter } from "node:events";
+import { platform } from "node:os";
+import { dial, type WS } from "../net/ws.js";
+import { log } from "../log.js";
+import { shortHash, socketPath } from "../paths.js";
+import type { Runtime, WakeBatch, Waker } from "../runtime/runtime.js";
+
+export class RpcError extends Error {
+  constructor(public code: number, message: string, public data?: unknown) {
+    super(message);
+  }
+}
+
+type Json = Record<string, unknown>;
+
+/** A JSON-RPC client of the app-server. Notifications and server requests come out as events. */
+export class AppServerClient extends EventEmitter<{ notification: [method: string, params: Json]; request: [method: string, id: unknown, params: Json]; close: [] }> {
+  private n = 0;
+  private pending = new Map<number, { resolve: (v: Json) => void; reject: (e: Error) => void; t: NodeJS.Timeout }>();
+  closed = false;
+
+  private constructor(private ws: WS) {
+    super();
+    ws.on("message", (text) => this.onText(text));
+    ws.on("close", () => {
+      this.closed = true;
+      for (const p of this.pending.values()) {
+        clearTimeout(p.t);
+        p.reject(new Error("app-server connection closed"));
+      }
+      this.pending.clear();
+      this.emit("close");
+    });
+    ws.on("error", () => undefined);
+  }
+
+  static async connect(sock: string, clientName = "meshkore"): Promise<AppServerClient> {
+    const ws = await dial("ws://localhost/", { socketPath: sock, timeoutMs: 5000 });
+    const c = new AppServerClient(ws);
+    await c.request("initialize", { clientInfo: { name: clientName, title: "MeshKore collaboration", version: "0.3.0" } });
+    c.notify("initialized", {});
+    return c;
+  }
+
+  request(method: string, params: Json, timeoutMs = 30_000): Promise<Json> {
+    const id = ++this.n;
+    return new Promise((resolve, reject) => {
+      const t = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`app-server ${method} timed out`));
+      }, timeoutMs);
+      this.pending.set(id, { resolve, reject, t });
+      if (!this.ws.send(JSON.stringify({ id, method, params }))) {
+        clearTimeout(t);
+        this.pending.delete(id);
+        reject(new Error("app-server connection closed"));
+      }
+    });
+  }
+
+  notify(method: string, params: Json): void {
+    this.ws.send(JSON.stringify({ method, params }));
+  }
+
+  close(): void {
+    this.ws.close();
+  }
+
+  private onText(text: string): void {
+    let m: Json;
+    try {
+      m = JSON.parse(text) as Json;
+    } catch {
+      return;
+    }
+    if (typeof m.method === "string") {
+      if (m.id !== undefined) this.emit("request", m.method, m.id, (m.params as Json) ?? {});
+      else this.emit("notification", m.method, (m.params as Json) ?? {});
+      return;
+    }
+    const p = this.pending.get(m.id as number);
+    if (!p) return;
+    this.pending.delete(m.id as number);
+    clearTimeout(p.t);
+    const err = m.error as { code?: number; message?: string; data?: unknown } | undefined;
+    if (err) p.reject(new RpcError(err.code ?? -1, err.message ?? "error", err.data));
+    else p.resolve((m.result as Json) ?? {});
+  }
+}
+
+export function appServerSocket(project: string): string {
+  return socketPath("codex", shortHash(project, 12));
+}
+
+/** Start an app-server on `sock`, or reuse the one already listening there. */
+export async function ensureAppServer(
+  sock: string,
+  o: { codexBin?: string; config?: string[]; env?: NodeJS.ProcessEnv } = {},
+): Promise<{ client: AppServerClient; child: ChildProcess | null }> {
+  if (existsSync(sock)) {
+    try {
+      return { client: await AppServerClient.connect(sock), child: null };
+    } catch {
+      if (platform() !== "win32") rmSync(sock, { force: true }); // stale socket from a dead server
+    }
+  }
+  const args = ["app-server", "--listen", `unix://${sock}`];
+  for (const c of o.config ?? []) args.push("-c", c);
+  const child = spawn(o.codexBin ?? "codex", args, { stdio: ["ignore", "ignore", "pipe"], env: o.env ?? process.env });
+  let stderr = "";
+  child.stderr?.on("data", (d: Buffer) => (stderr = (stderr + d.toString()).slice(-2000)));
+  for (let i = 0; i < 100; i++) {
+    if (child.exitCode !== null) throw new Error(`codex app-server exited (${child.exitCode}): ${stderr.slice(-400)}`);
+    if (existsSync(sock)) {
+      try {
+        return { client: await AppServerClient.connect(sock), child };
+      } catch {
+        /* not accepting yet */
+      }
+    }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  child.kill();
+  throw new Error("codex app-server did not open its socket");
+}
+
+const text = (t: string): Json[] => [{ type: "text", text: t }];
+
+/** The activation side: one thread, turns started or steered for peer messages. */
+export class CodexWaker implements Waker {
+  name = "codex app-server";
+  threadId: string | null = null;
+  activeTurn: string | null = null;
+  auth: "ok" | "required" | "unknown" = "unknown";
+  /** Turns this adapter started: any other turn on the thread was started by the person. */
+  private ours = new Set<string>();
+  private steeredInto: string | null = null;
+
+  constructor(private rt: Runtime, private client: AppServerClient, private o: { model?: string; cwd: string; cluster: string; agent: string }) {
+    client.on("notification", (method, params) => this.onNotification(method, params));
+    client.on("request", (method, id) => {
+      // Approvals belong to the person at the interface. Never answered here.
+      log("info", "app-server request left to the person's interface", { method, id: String(id) });
+    });
+  }
+
+  /** Open the mapped thread, or start one and map it. */
+  async open(): Promise<string> {
+    await this.readAuth();
+    const row = this.rt.store.get<{ session_id: string }>(
+      "SELECT session_id FROM sessions WHERE kind='codex' AND cluster=? AND agent=? AND project=?",
+      this.o.cluster, this.o.agent, this.rt.project,
+    );
+    if (row) {
+      try {
+        await this.client.request("thread/resume", { threadId: row.session_id, ...(this.o.model ? { model: this.o.model } : {}) });
+        this.bind(row.session_id);
+        return row.session_id;
+      } catch (e) {
+        log("warn", "mapped Codex thread could not be resumed; starting a new one", { err: (e as Error).message });
+      }
+    }
+    const r = await this.client.request("thread/start", { cwd: this.o.cwd, ...(this.o.model ? { model: this.o.model } : {}) });
+    const id = String((r.thread as Json | undefined)?.id ?? "");
+    if (!id) throw new Error("thread/start returned no thread id");
+    this.rt.store.run(
+      "INSERT OR REPLACE INTO sessions(kind,cluster,agent,project,session_id,active_turn,instance,updated_at) VALUES('codex',?,?,?,?,NULL,?,?)",
+      this.o.cluster, this.o.agent, this.rt.project, id, this.rt.instance, Date.now(),
+    );
+    this.bind(id);
+    return id;
+  }
+
+  private bind(id: string): void {
+    this.threadId = id;
+    this.rt.sessionId = id;
+    this.rt.store.setRuntimeSession(this.rt.instance, id);
+  }
+
+  async readAuth(): Promise<void> {
+    try {
+      const r = await this.client.request("account/read", { refreshToken: false });
+      const ok = !!r.account || r.requiresOpenaiAuth === false;
+      this.setAuth(ok ? "ok" : "required");
+    } catch {
+      this.auth = "unknown";
+    }
+  }
+
+  private setAuth(a: "ok" | "required"): void {
+    this.auth = a;
+    if (a === "required") this.rt.setState({ status: "authentication_required", task: "Codex needs a login" });
+    else if (this.rt.getState().status === "authentication_required") this.rt.setState({ status: "ready", task: "" });
+  }
+
+  ready(): boolean {
+    return !this.client.closed && !!this.threadId && this.auth !== "required";
+  }
+
+  async deliver(b: WakeBatch): Promise<boolean> {
+    const threadId = this.threadId;
+    if (!threadId) return false;
+    const input = text(b.text);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        if (this.activeTurn) {
+          const turn = this.activeTurn;
+          await this.client.request("turn/steer", { threadId, input, expectedTurnId: turn });
+          this.steeredInto = turn;
+          return true;
+        }
+        const r = await this.client.request("turn/start", { threadId, input });
+        const id = String((r.turn as Json | undefined)?.id ?? "");
+        if (id) {
+          this.ours.add(id);
+          this.activeTurn = id;
+        }
+        return true;
+      } catch (e) {
+        if (!(e instanceof RpcError) || e.code !== -32600) {
+          log("warn", "Codex did not take the message", { err: (e as Error).message });
+          return false;
+        }
+        // Measured: "no active turn to steer" → start one; "expected active turn id X but found Y" → steer Y.
+        const found = /but found ([0-9a-f-]{8,})/i.exec(e.message)?.[1];
+        this.activeTurn = found ?? null;
+      }
+    }
+    return false;
+  }
+
+  private onNotification(method: string, p: Json): void {
+    if (method === "account/updated") return void this.readAuth();
+    if (p.threadId !== this.threadId) return;
+    const turn = (p.turn as Json | undefined) ?? {};
+    const turnId = typeof turn.id === "string" ? turn.id : null;
+    if (method === "turn/started" && turnId) {
+      this.activeTurn = turnId;
+      // A turn the adapter did not start was started by the person.
+      if (!this.ours.has(turnId)) this.rt.personPrompt();
+      this.rt.setState({ status: "busy" });
+    } else if (method === "turn/completed" && turnId) {
+      if (this.activeTurn === turnId) this.activeTurn = null;
+      this.ours.delete(turnId);
+      if (this.steeredInto === turnId) this.steeredInto = null;
+      const status = turn.status;
+      if (status === "failed") {
+        const err = (turn.error as Json | undefined)?.message;
+        this.rt.setState({ status: "degraded", task: `last turn failed: ${String(err ?? "unknown error").slice(0, 150)}` });
+      } else this.rt.setState({ status: "ready", task: this.rt.getState().status === "degraded" ? "" : (this.rt.getState().task ?? "") });
+      // Ours or the person's (a steered message rides in it): either way the activation is over.
+      this.rt.activationEnded();
+      void this.rt.pumpWake();
+    }
+  }
+}
+
+/** `-c` overrides that give the Codex threads of this app-server the MeshKore tools, scoped to it. */
+export function mcpOverrides(command: string, args: string[], project: string): string[] {
+  const toml = (s: string): string => JSON.stringify(s);
+  return [
+    `mcp_servers.meshkore.command=${toml(command)}`,
+    `mcp_servers.meshkore.args=[${args.map(toml).join(",")}]`,
+    `mcp_servers.meshkore.env={MESHKORE_KIND=${toml("codex")},MESHKORE_PROJECT=${toml(project)}}`,
+  ];
+}

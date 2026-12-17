@@ -38,7 +38,7 @@ CREATE TABLE IF NOT EXISTS threads(
   hop INTEGER NOT NULL DEFAULT 1, subject TEXT, updated_at INTEGER NOT NULL, PRIMARY KEY(cluster, agent, thread));
 CREATE TABLE IF NOT EXISTS runtimes(
   instance TEXT PRIMARY KEY, pid INTEGER NOT NULL, ancestors TEXT NOT NULL, project TEXT NOT NULL, kind TEXT NOT NULL,
-  socket TEXT NOT NULL, session_id TEXT, waiter INTEGER NOT NULL DEFAULT 0, started_at INTEGER NOT NULL);
+  socket TEXT NOT NULL, session_id TEXT, role TEXT NOT NULL DEFAULT 'mcp', started_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS claims(cluster TEXT NOT NULL, agent TEXT NOT NULL, instance TEXT NOT NULL, pid INTEGER NOT NULL, PRIMARY KEY(cluster, agent));
 CREATE TABLE IF NOT EXISTS sessions(
   kind TEXT NOT NULL, cluster TEXT NOT NULL, agent TEXT NOT NULL, project TEXT NOT NULL, session_id TEXT NOT NULL,
@@ -105,7 +105,8 @@ export interface RuntimeRow {
   kind: string;
   socket: string;
   session_id: string | null;
-  waiter: number;
+  /** `mcp` (a client's own server), `launcher` (a host adapter that also serves tools to its client's server). */
+  role: string;
   started_at: number;
 }
 
@@ -202,9 +203,12 @@ export class Store {
   registerRuntime(r: RuntimeRow): void {
     for (const old of this.all<RuntimeRow>("SELECT * FROM runtimes")) if (!pidAlive(old.pid)) this.release(old.instance);
     this.run(
-      "INSERT OR REPLACE INTO runtimes(instance,pid,ancestors,project,kind,socket,session_id,waiter,started_at) VALUES(?,?,?,?,?,?,?,?,?)",
-      r.instance, r.pid, r.ancestors, r.project, r.kind, r.socket, r.session_id, r.waiter, r.started_at,
+      "INSERT OR REPLACE INTO runtimes(instance,pid,ancestors,project,kind,socket,session_id,role,started_at) VALUES(?,?,?,?,?,?,?,?,?)",
+      r.instance, r.pid, r.ancestors, r.project, r.kind, r.socket, r.session_id, r.role, r.started_at,
     );
+  }
+  setRuntimeSession(instance: string, sessionId: string): void {
+    this.run("UPDATE runtimes SET session_id=? WHERE instance=?", sessionId, instance);
   }
   liveRuntimes(): RuntimeRow[] {
     return this.all<RuntimeRow>("SELECT * FROM runtimes ORDER BY started_at DESC").filter((r) => pidAlive(r.pid));
