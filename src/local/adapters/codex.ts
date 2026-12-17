@@ -17,6 +17,7 @@ import { dial, type WS } from "../net/ws.js";
 import { log } from "../log.js";
 import { shortHash, socketPath } from "../paths.js";
 import type { Runtime, WakeBatch, Waker } from "../runtime/runtime.js";
+import { instructions } from "../mcp/awareness.js";
 
 export class RpcError extends Error {
   constructor(public code: number, message: string, public data?: unknown) {
@@ -119,7 +120,9 @@ export async function ensureAppServer(
   }
   const args = ["app-server", "--listen", `unix://${sock}`];
   for (const c of o.config ?? []) args.push("-c", c);
-  const child = spawn(o.codexBin ?? "codex", args, { stdio: ["ignore", "ignore", "pipe"], env: o.env ?? process.env });
+  // Its own process group: the `codex` launcher script forks the native server,
+  // and stopping only the script left the server running (measured).
+  const child = spawn(o.codexBin ?? "codex", args, { stdio: ["ignore", "ignore", "pipe"], env: o.env ?? process.env, detached: platform() !== "win32" });
   let stderr = "";
   child.stderr?.on("data", (d: Buffer) => (stderr = (stderr + d.toString()).slice(-2000)));
   for (let i = 0; i < 100; i++) {
@@ -133,8 +136,19 @@ export async function ensureAppServer(
     }
     await new Promise((r) => setTimeout(r, 100));
   }
-  child.kill();
+  stopAppServer(child);
   throw new Error("codex app-server did not open its socket");
+}
+
+/** Stop an app-server this process started, with everything it forked. */
+export function stopAppServer(child: ChildProcess | null): void {
+  if (!child?.pid || child.exitCode !== null) return;
+  try {
+    if (platform() !== "win32") process.kill(-child.pid, "SIGTERM");
+    else child.kill();
+  } catch {
+    child.kill();
+  }
 }
 
 const text = (t: string): Json[] => [{ type: "text", text: t }];
@@ -191,6 +205,13 @@ export class CodexWaker implements Waker {
     });
     const id = String((r.thread as Json | undefined)?.id ?? "");
     if (!id) throw new Error("thread/start returned no thread id");
+    // Measured: a thread has no rollout until something is in it, and until then
+    // `codex resume <id>` (the person's interface) is refused. The team context
+    // goes in first, as a developer message, which also gives the model awareness.
+    await this.client.request("thread/inject_items", {
+      threadId: id,
+      items: [{ type: "message", role: "developer", content: [{ type: "input_text", text: instructions(this.rt) }] }],
+    });
     this.rt.store.run(
       "INSERT OR REPLACE INTO sessions(kind,cluster,agent,project,session_id,active_turn,instance,updated_at) VALUES('codex',?,?,?,?,NULL,?,?)",
       this.o.cluster, this.o.agent, this.rt.project, id, this.rt.instance, Date.now(),
@@ -286,7 +307,7 @@ export class CodexWaker implements Waker {
 }
 
 /** `-c` overrides that give the Codex threads of this app-server the MeshKore tools, scoped to it. */
-export function mcpOverrides(command: string, args: string[], project: string): string[] {
+export function mcpOverrides(command: string, args: string[], project: string, toolApproval: string | null = "approve"): string[] {
   const toml = (s: string): string => JSON.stringify(s);
   // The tools' server must find this launcher's state: pass the runtime's own settings through.
   const pass = ["MESHKORE_HOME", "MESHKORE_RELAY", "MESHKORE_SECRETS", "MESHKORE_HOSTED_MCP"]
@@ -297,5 +318,10 @@ export function mcpOverrides(command: string, args: string[], project: string): 
     `mcp_servers.meshkore.command=${toml(command)}`,
     `mcp_servers.meshkore.args=[${args.map(toml).join(",")}]`,
     `mcp_servers.meshkore.env={MESHKORE_KIND=${toml("codex")},MESHKORE_PROJECT=${toml(project)}${pass}}`,
+    // Measured: Codex asks before every MCP tool call, so without this a peer's
+    // question can never be answered unattended. It covers the MeshKore tools of
+    // this app-server only — never shell commands, file edits or other servers,
+    // whose approvals stay with the person. `--tool-approval prompt` turns it off.
+    ...(toolApproval ? [`mcp_servers.meshkore.default_tools_approval_mode=${toml(toolApproval)}`] : []),
   ];
 }

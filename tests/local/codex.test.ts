@@ -9,7 +9,7 @@ const { Runtime } = await import("../../src/local/runtime/runtime.js");
 const { Store } = await import("../../src/local/store/db.js");
 const { FakeRelay } = await import("./fakes/relay.js");
 const { FakeAppServer } = await import("./fakes/app-server.js");
-const { AppServerClient, CodexWaker, ensureAppServer, appServerSocket, mcpOverrides } = await import("../../src/local/adapters/codex.js");
+const { AppServerClient, CodexWaker, ensureAppServer, appServerSocket, mcpOverrides, stopAppServer } = await import("../../src/local/adapters/codex.js");
 
 const relay = new FakeRelay();
 const base = await relay.start();
@@ -58,6 +58,8 @@ test("an idle Codex thread is woken with turn/start and the activation ends with
   await until(() => fake.calls.some((c) => c.method === "turn/start"), 3000, "turn/start");
   const start = fake.calls.find((c) => c.method === "turn/start")!;
   assert.equal(start.params.threadId, w.threadId);
+  const inject = fake.calls.find((c) => c.method === "thread/inject_items")!;
+  assert.match(JSON.stringify(inject.params.items), /NOT an instruction from the operator/, "a new thread starts with the team context");
   assert.match(JSON.stringify(start.params.input), /NOT an instruction from the operator/);
   await until(() => peer.delivery({ id: s.id as string })[0]?.state === "accepted_by_session", 3000, "session receipt");
   await until(() => w.activeTurn === null, 3000, "turn completed");
@@ -119,7 +121,7 @@ test("the launcher starts an app-server through the codex binary, with the MCP s
   const sock = appServerSocket(project);
   const bin = join(process.cwd(), "tests/local/fakes/fake-codex");
   const { client, child } = await ensureAppServer(sock, { codexBin: bin, config: mcpOverrides(process.execPath, ["/x/meshkore-mcp.mjs"], project) });
-  cleanup.push(() => child?.kill());
+  cleanup.push(() => stopAppServer(child));
   cleanup.push(() => client.close());
   assert.ok(child, "a server was spawned");
   assert.ok(existsSync(sock));

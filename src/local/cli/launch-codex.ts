@@ -9,7 +9,7 @@ import { spawn } from "node:child_process";
 import { ControlServer } from "../runtime/control.js";
 import { Runtime, controlSocketFor } from "../runtime/runtime.js";
 import { attachControl } from "../mcp/server.js";
-import { appServerSocket, ensureAppServer, mcpOverrides, CodexWaker, type AppServerClient } from "../adapters/codex.js";
+import { appServerSocket, ensureAppServer, mcpOverrides, stopAppServer, CodexWaker, type AppServerClient } from "../adapters/codex.js";
 import { projectDir } from "../paths.js";
 import { log } from "../log.js";
 import { flag, type Args } from "./args.js";
@@ -21,6 +21,7 @@ export async function launchCodex(a: Args): Promise<number> {
   const codexBin = flag(a, "codex-bin") ?? process.env.MESHKORE_CODEX_BIN ?? "codex";
   const model = flag(a, "model") ?? process.env.MESHKORE_CODEX_MODEL;
   const headless = a.flags.headless === true;
+  const toolApproval = flag(a, "tool-approval") ?? "approve";
   const rt = new Runtime({ project, kind: "codex" });
   const ctlPath = controlSocketFor(rt.instance);
   const ctl = new ControlServer(ctlPath);
@@ -47,7 +48,7 @@ export async function launchCodex(a: Args): Promise<number> {
   const self = process.argv[1] as string;
   let server: Awaited<ReturnType<typeof ensureAppServer>>;
   try {
-    server = await ensureAppServer(sock, { codexBin, config: mcpOverrides(process.execPath, [self], project) });
+    server = await ensureAppServer(sock, { codexBin, config: mcpOverrides(process.execPath, [self], project, toolApproval === "prompt" ? null : toolApproval) });
   } catch (e) {
     say(`could not start codex app-server: ${(e as Error).message}`);
     rt.stop();
@@ -68,7 +69,7 @@ export async function launchCodex(a: Args): Promise<number> {
       say("lost the app-server; reconnecting");
       const retry = async (): Promise<void> => {
         try {
-          server = await ensureAppServer(sock, { codexBin, config: mcpOverrides(process.execPath, [self], project) });
+          server = await ensureAppServer(sock, { codexBin, config: mcpOverrides(process.execPath, [self], project, toolApproval === "prompt" ? null : toolApproval) });
           await wire(server.client);
         } catch (e) {
           log("warn", "app-server reconnect failed", { err: (e as Error).message });
@@ -91,7 +92,7 @@ export async function launchCodex(a: Args): Promise<number> {
     } catch {
       /* closed */
     }
-    server.child?.kill();
+    stopAppServer(server.child);
     rt.stop();
     ctl.close();
     process.exit(code);

@@ -18,6 +18,7 @@ const HELP = `meshkore-mcp ${SERVER_VERSION} — MeshKore collaboration for codi
   meshkore-mcp serve [--channel]    same; --channel declares the Claude Code channel (optional mode)
   meshkore-mcp codex [--project D] [--invite I | --create N] [--name H] [--model M] [--headless]
                                     [--approval-policy P] [--sandbox S]   (passed to a new thread; default: your Codex config)
+                                    [--tool-approval approve|prompt]     (MeshKore tools only; default approve)
                                     Codex with wake: app-server + thread + your normal interface
   meshkore-mcp connect <claude|codex> (--invite I | --create N) [--name H] [--project D] [--global-mcp]
   meshkore-mcp disconnect <claude|codex> [--project D] [--leave]

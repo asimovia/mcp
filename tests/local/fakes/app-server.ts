@@ -78,6 +78,8 @@ export class FakeAppServer {
         this.threads.set(id, { active: null, inputs: [] });
         return ok({ thread: { id } });
       }
+      case "thread/inject_items":
+        return ok({});
       case "thread/resume": {
         const id = String(p.threadId);
         if (!this.threads.has(id)) this.threads.set(id, { active: null, inputs: [] }); // persisted history, as measured

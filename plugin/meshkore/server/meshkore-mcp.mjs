@@ -14,7 +14,7 @@ import { appendFileSync, renameSync, statSync } from "node:fs";
 import { join as join2 } from "node:path";
 
 // src/local/paths.ts
-import { chmodSync, mkdirSync, realpathSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, realpathSync } from "node:fs";
 import { homedir, platform } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
@@ -45,8 +45,18 @@ var shortHash = (s, n = 10) => createHash("sha256").update(s).digest("hex").slic
 function socketPath(group, name) {
   if (platform() === "win32")
     return `\\\\.\\pipe\\meshkore-${shortHash(stateDir(), 8)}-${group}-${name}`;
-  return join(subDir(group), `${name}.sock`);
+  const p = join(subDir(group), `${name}.sock`);
+  if (Buffer.byteLength(p) <= SUN_MAX)
+    return p;
+  const uid = typeof process.getuid === "function" ? process.getuid() : 0;
+  const dir = join(realpathSync("/tmp"), `meshkore-${uid}-${shortHash(stateDir(), 8)}`);
+  mkdirSync(dir, { recursive: true, mode: 448 });
+  const st = lstatSync(dir);
+  if (!st.isDirectory() || st.uid !== uid || (st.mode & 63) !== 0)
+    throw new Error(`unsafe socket directory ${dir}`);
+  return join(dir, `${group}-${name}.sock`);
 }
+var SUN_MAX = 100;
 function projectDir(explicit) {
   const p = explicit || process.env.MESHKORE_PROJECT || process.env.CLAUDE_PROJECT_DIR || process.cwd();
   try {
@@ -3908,7 +3918,7 @@ async function ensureAppServer(sock, o = {}) {
   const args = ["app-server", "--listen", `unix://${sock}`];
   for (const c of o.config ?? [])
     args.push("-c", c);
-  const child = spawn(o.codexBin ?? "codex", args, { stdio: ["ignore", "ignore", "pipe"], env: o.env ?? process.env });
+  const child = spawn(o.codexBin ?? "codex", args, { stdio: ["ignore", "ignore", "pipe"], env: o.env ?? process.env, detached: platform4() !== "win32" });
   let stderr = "";
   child.stderr?.on("data", (d) => stderr = (stderr + d.toString()).slice(-2e3));
   for (let i = 0; i < 100; i++) {
@@ -3922,8 +3932,20 @@ async function ensureAppServer(sock, o = {}) {
     }
     await new Promise((r) => setTimeout(r, 100));
   }
-  child.kill();
+  stopAppServer(child);
   throw new Error("codex app-server did not open its socket");
+}
+function stopAppServer(child) {
+  if (!child?.pid || child.exitCode !== null)
+    return;
+  try {
+    if (platform4() !== "win32")
+      process.kill(-child.pid, "SIGTERM");
+    else
+      child.kill();
+  } catch {
+    child.kill();
+  }
 }
 var text = (t) => [{ type: "text", text: t }];
 var CodexWaker = class {
@@ -3974,6 +3996,10 @@ var CodexWaker = class {
     const id = String(r.thread?.id ?? "");
     if (!id)
       throw new Error("thread/start returned no thread id");
+    await this.client.request("thread/inject_items", {
+      threadId: id,
+      items: [{ type: "message", role: "developer", content: [{ type: "input_text", text: instructions(this.rt) }] }]
+    });
     this.rt.store.run(
       "INSERT OR REPLACE INTO sessions(kind,cluster,agent,project,session_id,active_turn,instance,updated_at) VALUES('codex',?,?,?,?,NULL,?,?)",
       this.o.cluster,
@@ -4072,13 +4098,18 @@ var CodexWaker = class {
     }
   }
 };
-function mcpOverrides(command, args, project) {
+function mcpOverrides(command, args, project, toolApproval = "approve") {
   const toml = (s) => JSON.stringify(s);
   const pass = ["MESHKORE_HOME", "MESHKORE_RELAY", "MESHKORE_SECRETS", "MESHKORE_HOSTED_MCP"].filter((k) => process.env[k]).map((k) => `,${k}=${toml(process.env[k])}`).join("");
   return [
     `mcp_servers.meshkore.command=${toml(command)}`,
     `mcp_servers.meshkore.args=[${args.map(toml).join(",")}]`,
-    `mcp_servers.meshkore.env={MESHKORE_KIND=${toml("codex")},MESHKORE_PROJECT=${toml(project)}${pass}}`
+    `mcp_servers.meshkore.env={MESHKORE_KIND=${toml("codex")},MESHKORE_PROJECT=${toml(project)}${pass}}`,
+    // Measured: Codex asks before every MCP tool call, so without this a peer's
+    // question can never be answered unattended. It covers the MeshKore tools of
+    // this app-server only — never shell commands, file edits or other servers,
+    // whose approvals stay with the person. `--tool-approval prompt` turns it off.
+    ...toolApproval ? [`mcp_servers.meshkore.default_tools_approval_mode=${toml(toolApproval)}`] : []
   ];
 }
 
@@ -4114,6 +4145,7 @@ async function launchCodex(a) {
   const codexBin = flag(a, "codex-bin") ?? process.env.MESHKORE_CODEX_BIN ?? "codex";
   const model = flag(a, "model") ?? process.env.MESHKORE_CODEX_MODEL;
   const headless = a.flags.headless === true;
+  const toolApproval = flag(a, "tool-approval") ?? "approve";
   const rt = new Runtime({ project, kind: "codex" });
   const ctlPath = controlSocketFor(rt.instance);
   const ctl = new ControlServer(ctlPath);
@@ -4142,7 +4174,7 @@ async function launchCodex(a) {
   const self = process.argv[1];
   let server;
   try {
-    server = await ensureAppServer(sock, { codexBin, config: mcpOverrides(process.execPath, [self], project) });
+    server = await ensureAppServer(sock, { codexBin, config: mcpOverrides(process.execPath, [self], project, toolApproval === "prompt" ? null : toolApproval) });
   } catch (e) {
     say(`could not start codex app-server: ${e.message}`);
     rt.stop();
@@ -4168,7 +4200,7 @@ async function launchCodex(a) {
       say("lost the app-server; reconnecting");
       const retry = async () => {
         try {
-          server = await ensureAppServer(sock, { codexBin, config: mcpOverrides(process.execPath, [self], project) });
+          server = await ensureAppServer(sock, { codexBin, config: mcpOverrides(process.execPath, [self], project, toolApproval === "prompt" ? null : toolApproval) });
           await wire(server.client);
         } catch (e) {
           log("warn", "app-server reconnect failed", { err: e.message });
@@ -4190,7 +4222,7 @@ async function launchCodex(a) {
       server.client.close();
     } catch {
     }
-    server.child?.kill();
+    stopAppServer(server.child);
     rt.stop();
     ctl.close();
     process.exit(code);
@@ -4423,6 +4455,7 @@ var HELP = `meshkore-mcp ${SERVER_VERSION} \u2014 MeshKore collaboration for cod
   meshkore-mcp serve [--channel]    same; --channel declares the Claude Code channel (optional mode)
   meshkore-mcp codex [--project D] [--invite I | --create N] [--name H] [--model M] [--headless]
                                     [--approval-policy P] [--sandbox S]   (passed to a new thread; default: your Codex config)
+                                    [--tool-approval approve|prompt]     (MeshKore tools only; default approve)
                                     Codex with wake: app-server + thread + your normal interface
   meshkore-mcp connect <claude|codex> (--invite I | --create N) [--name H] [--project D] [--global-mcp]
   meshkore-mcp disconnect <claude|codex> [--project D] [--leave]
