@@ -43,7 +43,8 @@ export class WS extends EventEmitter<WsEvents> {
       if (!this.closed) this.emit("error", e);
       this.finish(1006, e.message);
     });
-    if (head?.length) queueMicrotask(() => this.feed(head));
+    // After the opener has attached its listeners (it resumes on a microtask).
+    if (head?.length) setImmediate(() => this.feed(head));
   }
 
   send(text: string): boolean {
