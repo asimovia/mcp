@@ -1,0 +1,314 @@
+/**
+ * The durable store: memberships, roster cache, inbox, outbox, threads,
+ * session mappings, activations and notices, in one SQLite file under the
+ * state directory. Several runtime processes open it at once (one per
+ * session), so it runs in WAL mode with a busy timeout, and every row is
+ * scoped by (cluster, agent).
+ */
+
+import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import { chmodSync } from "node:fs";
+import { join } from "node:path";
+import { stateDir } from "../paths.js";
+
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS memberships(
+  cluster TEXT NOT NULL, agent TEXT NOT NULL, base_agent TEXT NOT NULL, project TEXT NOT NULL,
+  kind TEXT NOT NULL, relay TEXT NOT NULL, name TEXT, did TEXT NOT NULL, pk TEXT NOT NULL,
+  created_at INTEGER NOT NULL, PRIMARY KEY(cluster, agent));
+CREATE TABLE IF NOT EXISTS peers(
+  cluster TEXT NOT NULL, agent TEXT NOT NULL, peer TEXT NOT NULL, did TEXT, pk TEXT, kind TEXT,
+  verified INTEGER NOT NULL DEFAULT 0, online INTEGER NOT NULL DEFAULT 0, state TEXT, seen_at INTEGER,
+  PRIMARY KEY(cluster, agent, peer));
+CREATE TABLE IF NOT EXISTS trust(cluster TEXT NOT NULL, peer TEXT NOT NULL, level TEXT NOT NULL, PRIMARY KEY(cluster, peer));
+CREATE TABLE IF NOT EXISTS outbox(
+  id TEXT PRIMARY KEY, cluster TEXT NOT NULL, agent TEXT NOT NULL, peer TEXT NOT NULL, thread TEXT NOT NULL,
+  type TEXT NOT NULL, k TEXT NOT NULL, envelope TEXT NOT NULL, state TEXT NOT NULL, reason TEXT,
+  attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER, expires_at INTEGER NOT NULL,
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS outbox_open ON outbox(cluster, agent, state);
+CREATE TABLE IF NOT EXISTS inbox(
+  cluster TEXT NOT NULL, agent TEXT NOT NULL, id TEXT NOT NULL, peer TEXT NOT NULL, thread TEXT NOT NULL,
+  type TEXT NOT NULL, k TEXT NOT NULL, envelope TEXT NOT NULL, received_at INTEGER NOT NULL,
+  wake INTEGER NOT NULL DEFAULT 0, delivered_at INTEGER, surfaced_at INTEGER, receipt TEXT, receipt_reason TEXT,
+  PRIMARY KEY(cluster, agent, id));
+CREATE INDEX IF NOT EXISTS inbox_thread ON inbox(cluster, agent, thread);
+CREATE TABLE IF NOT EXISTS threads(
+  cluster TEXT NOT NULL, agent TEXT NOT NULL, thread TEXT NOT NULL, peer TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open',
+  hop INTEGER NOT NULL DEFAULT 1, subject TEXT, updated_at INTEGER NOT NULL, PRIMARY KEY(cluster, agent, thread));
+CREATE TABLE IF NOT EXISTS runtimes(
+  instance TEXT PRIMARY KEY, pid INTEGER NOT NULL, ancestors TEXT NOT NULL, project TEXT NOT NULL, kind TEXT NOT NULL,
+  socket TEXT NOT NULL, session_id TEXT, waiter INTEGER NOT NULL DEFAULT 0, started_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS claims(cluster TEXT NOT NULL, agent TEXT NOT NULL, instance TEXT NOT NULL, pid INTEGER NOT NULL, PRIMARY KEY(cluster, agent));
+CREATE TABLE IF NOT EXISTS sessions(
+  kind TEXT NOT NULL, cluster TEXT NOT NULL, agent TEXT NOT NULL, project TEXT NOT NULL, session_id TEXT NOT NULL,
+  active_turn TEXT, instance TEXT, updated_at INTEGER NOT NULL, PRIMARY KEY(kind, cluster, agent, project));
+CREATE TABLE IF NOT EXISTS activations(cluster TEXT NOT NULL, agent TEXT NOT NULL, peer TEXT NOT NULL, ts INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS notices(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, cluster TEXT NOT NULL, agent TEXT NOT NULL, text TEXT NOT NULL, ts INTEGER NOT NULL, shown_at INTEGER);
+CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT NOT NULL);
+`;
+
+export interface MembershipRow {
+  cluster: string;
+  agent: string;
+  base_agent: string;
+  project: string;
+  kind: string;
+  relay: string;
+  name: string | null;
+  did: string;
+  pk: string;
+  created_at: number;
+}
+
+export interface OutboxRow {
+  id: string;
+  cluster: string;
+  agent: string;
+  peer: string;
+  thread: string;
+  type: string;
+  k: string;
+  envelope: string;
+  state: string;
+  reason: string | null;
+  attempts: number;
+  next_at: number | null;
+  expires_at: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface InboxRow {
+  cluster: string;
+  agent: string;
+  id: string;
+  peer: string;
+  thread: string;
+  type: string;
+  k: string;
+  envelope: string;
+  received_at: number;
+  wake: number;
+  delivered_at: number | null;
+  surfaced_at: number | null;
+  receipt: string | null;
+  receipt_reason: string | null;
+}
+
+export interface RuntimeRow {
+  instance: string;
+  pid: number;
+  ancestors: string;
+  project: string;
+  kind: string;
+  socket: string;
+  session_id: string | null;
+  waiter: number;
+  started_at: number;
+}
+
+/** Delivery states in the order evidence accumulates (collaboration.md §6.1). */
+export const STATE_RANK: Record<string, number> = {
+  queued: 0,
+  sent: 1,
+  relay_acknowledged: 2,
+  received_by_runtime: 3,
+  accepted_by_session: 4,
+  processing: 5,
+  responded: 6,
+  failed: 9,
+  expired: 9,
+};
+
+export function pidAlive(pid: number): boolean {
+  if (pid === process.pid) return true;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+export class Store {
+  readonly db: DatabaseSync;
+
+  constructor(file?: string) {
+    const path = file ?? join(stateDir(), "collab.db");
+    this.db = new DatabaseSync(path);
+    this.db.exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA synchronous=NORMAL;");
+    this.db.exec(SCHEMA);
+    if (path !== ":memory:") {
+      try {
+        chmodSync(path, 0o600);
+      } catch {
+        /* Windows */
+      }
+    }
+  }
+
+  close(): void {
+    try {
+      this.db.close();
+    } catch {
+      /* already closed */
+    }
+  }
+
+  run(sql: string, ...p: SQLInputValue[]): number {
+    return Number(this.db.prepare(sql).run(...p).changes);
+  }
+  get<T>(sql: string, ...p: SQLInputValue[]): T | undefined {
+    return this.db.prepare(sql).get(...p) as T | undefined;
+  }
+  all<T>(sql: string, ...p: SQLInputValue[]): T[] {
+    return this.db.prepare(sql).all(...p) as T[];
+  }
+
+  // ── memberships and claims ──
+  memberships(project?: string, kind?: string): MembershipRow[] {
+    if (project && kind) return this.all("SELECT * FROM memberships WHERE project=? AND kind=? ORDER BY created_at, agent", project, kind);
+    return this.all("SELECT * FROM memberships ORDER BY created_at, agent");
+  }
+  membership(cluster: string, agent: string): MembershipRow | undefined {
+    return this.get("SELECT * FROM memberships WHERE cluster=? AND agent=?", cluster, agent);
+  }
+  putMembership(m: MembershipRow): void {
+    this.run(
+      "INSERT OR REPLACE INTO memberships(cluster,agent,base_agent,project,kind,relay,name,did,pk,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+      m.cluster, m.agent, m.base_agent, m.project, m.kind, m.relay, m.name, m.did, m.pk, m.created_at,
+    );
+  }
+  deleteMembership(cluster: string, agent: string): void {
+    for (const t of ["memberships", "peers", "outbox", "inbox", "threads", "claims", "activations", "notices", "sessions"])
+      this.run(`DELETE FROM ${t} WHERE cluster=? AND agent=?`, cluster, agent);
+  }
+
+  /** Take the (cluster, agent) identity for this process, unless a live process holds it. */
+  claim(cluster: string, agent: string, instance: string): boolean {
+    const c = this.get<{ instance: string; pid: number }>("SELECT instance, pid FROM claims WHERE cluster=? AND agent=?", cluster, agent);
+    if (c && c.instance !== instance && pidAlive(c.pid)) return false;
+    this.run("INSERT OR REPLACE INTO claims(cluster,agent,instance,pid) VALUES(?,?,?,?)", cluster, agent, instance, process.pid);
+    return true;
+  }
+  release(instance: string): void {
+    this.run("DELETE FROM claims WHERE instance=?", instance);
+    this.run("DELETE FROM runtimes WHERE instance=?", instance);
+  }
+
+  // ── runtimes ──
+  registerRuntime(r: RuntimeRow): void {
+    for (const old of this.all<RuntimeRow>("SELECT * FROM runtimes")) if (!pidAlive(old.pid)) this.release(old.instance);
+    this.run(
+      "INSERT OR REPLACE INTO runtimes(instance,pid,ancestors,project,kind,socket,session_id,waiter,started_at) VALUES(?,?,?,?,?,?,?,?,?)",
+      r.instance, r.pid, r.ancestors, r.project, r.kind, r.socket, r.session_id, r.waiter, r.started_at,
+    );
+  }
+  liveRuntimes(): RuntimeRow[] {
+    return this.all<RuntimeRow>("SELECT * FROM runtimes ORDER BY started_at DESC").filter((r) => pidAlive(r.pid));
+  }
+
+  // ── trust ──
+  trustOf(cluster: string, peer: string): string | undefined {
+    return (
+      this.get<{ level: string }>("SELECT level FROM trust WHERE cluster=? AND peer=?", cluster, peer)?.level ??
+      this.get<{ level: string }>("SELECT level FROM trust WHERE cluster=? AND peer='*'", cluster)?.level
+    );
+  }
+  setTrust(cluster: string, peer: string, level: string | null): void {
+    if (level === null) this.run("DELETE FROM trust WHERE cluster=? AND peer=?", cluster, peer);
+    else this.run("INSERT OR REPLACE INTO trust(cluster,peer,level) VALUES(?,?,?)", cluster, peer, level);
+  }
+
+  // ── outbox ──
+  putOutbox(r: OutboxRow): void {
+    this.run(
+      "INSERT INTO outbox(id,cluster,agent,peer,thread,type,k,envelope,state,reason,attempts,next_at,expires_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+      r.id, r.cluster, r.agent, r.peer, r.thread, r.type, r.k, r.envelope, r.state, r.reason, r.attempts, r.next_at, r.expires_at, r.created_at, r.updated_at,
+    );
+  }
+  outbox(id: string): OutboxRow | undefined {
+    return this.get("SELECT * FROM outbox WHERE id=?", id);
+  }
+  /** Move a message forward. A state never moves back, and terminal states stay. */
+  advance(id: string, state: string, reason?: string | null): boolean {
+    const row = this.outbox(id);
+    if (!row) return false;
+    const from = STATE_RANK[row.state] ?? 0;
+    const to = STATE_RANK[state] ?? 0;
+    if (from >= 9 || to <= from) return false;
+    this.run("UPDATE outbox SET state=?, reason=?, updated_at=? WHERE id=?", state, reason ?? row.reason, Date.now(), id);
+    return true;
+  }
+  /** Not yet confirmed by the recipient's runtime: the rows retry and expiry look at. */
+  unconfirmed(cluster: string, agent: string, peer?: string): OutboxRow[] {
+    const base = "SELECT * FROM outbox WHERE cluster=? AND agent=? AND state IN ('queued','sent','relay_acknowledged')";
+    return peer
+      ? this.all(base + " AND peer=? ORDER BY created_at", cluster, agent, peer)
+      : this.all(base + " ORDER BY created_at", cluster, agent);
+  }
+
+  // ── inbox ──
+  inboxRow(cluster: string, agent: string, id: string): InboxRow | undefined {
+    return this.get("SELECT * FROM inbox WHERE cluster=? AND agent=? AND id=?", cluster, agent, id);
+  }
+  putInbox(r: InboxRow): void {
+    this.run(
+      "INSERT OR IGNORE INTO inbox(cluster,agent,id,peer,thread,type,k,envelope,received_at,wake,delivered_at,surfaced_at,receipt,receipt_reason) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+      r.cluster, r.agent, r.id, r.peer, r.thread, r.type, r.k, r.envelope, r.received_at, r.wake, r.delivered_at, r.surfaced_at, r.receipt, r.receipt_reason,
+    );
+  }
+
+  // ── threads ──
+  touchThread(cluster: string, agent: string, thread: string, peer: string, hop: number, subject?: string): void {
+    this.run(
+      `INSERT INTO threads(cluster,agent,thread,peer,status,hop,subject,updated_at) VALUES(?,?,?,?,'open',?,?,?)
+       ON CONFLICT(cluster,agent,thread) DO UPDATE SET hop=excluded.hop, updated_at=excluded.updated_at`,
+      cluster, agent, thread, peer, hop, subject?.slice(0, 120) ?? null, Date.now(),
+    );
+  }
+  threadStatus(cluster: string, agent: string, thread: string): string {
+    return this.get<{ status: string }>("SELECT status FROM threads WHERE cluster=? AND agent=? AND thread=?", cluster, agent, thread)?.status ?? "open";
+  }
+  setThreadStatus(cluster: string, agent: string, thread: string, status: string): void {
+    this.run("UPDATE threads SET status=?, updated_at=? WHERE cluster=? AND agent=? AND thread=?", status, Date.now(), cluster, agent, thread);
+  }
+
+  // ── activations and notices ──
+  activation(cluster: string, agent: string, peer: string): void {
+    this.run("INSERT INTO activations(cluster,agent,peer,ts) VALUES(?,?,?,?)", cluster, agent, peer, Date.now());
+  }
+  activationsSince(cluster: string, agent: string, since: number, peer?: string): number {
+    const r = peer
+      ? this.get<{ n: number }>("SELECT COUNT(*) n FROM activations WHERE cluster=? AND agent=? AND ts>=? AND peer=?", cluster, agent, since, peer)
+      : this.get<{ n: number }>("SELECT COUNT(*) n FROM activations WHERE cluster=? AND agent=? AND ts>=? AND peer='*'", cluster, agent, since);
+    return r?.n ?? 0;
+  }
+  notice(cluster: string, agent: string, text: string): void {
+    this.run("INSERT INTO notices(cluster,agent,text,ts) VALUES(?,?,?,?)", cluster, agent, text, Date.now());
+  }
+  takeNotices(cluster: string, agent: string): string[] {
+    const rows = this.all<{ id: number; text: string }>("SELECT id, text FROM notices WHERE cluster=? AND agent=? AND shown_at IS NULL ORDER BY id", cluster, agent);
+    if (rows.length) this.run("UPDATE notices SET shown_at=? WHERE cluster=? AND agent=? AND shown_at IS NULL", Date.now(), cluster, agent);
+    return rows.map((r) => r.text);
+  }
+
+  /** Drop what is past its retention: processed ids, finished outbox rows, old activations. */
+  purge(retentionSecs: number): void {
+    const cut = Date.now() - retentionSecs * 1000;
+    this.run("DELETE FROM inbox WHERE received_at<?", cut);
+    this.run("DELETE FROM outbox WHERE updated_at<? AND state IN ('responded','failed','expired','accepted_by_session','processing','received_by_runtime')", cut);
+    this.run("DELETE FROM activations WHERE ts<?", Date.now() - 2 * 3600_000);
+    this.run("DELETE FROM notices WHERE shown_at IS NOT NULL AND shown_at<?", cut);
+  }
+
+  kv(k: string): string | undefined {
+    return this.get<{ v: string }>("SELECT v FROM kv WHERE k=?", k)?.v;
+  }
+  setKv(k: string, v: string | null): void {
+    if (v === null) this.run("DELETE FROM kv WHERE k=?", k);
+    else this.run("INSERT OR REPLACE INTO kv(k,v) VALUES(?,?)", k, v);
+  }
+}

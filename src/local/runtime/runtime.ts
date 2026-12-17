@@ -1,0 +1,1069 @@
+/**
+ * The runtime: one process speaking for one identity per cluster.
+ *
+ * It holds the cluster links, the roster, the durable inbox and outbox and
+ * the delivery state machine, and it decides — before anything reaches a
+ * model — whether a peer's message may be delivered, may wake a session, or
+ * must be refused. Hosts plug in through two seams: a `Waker` (how a turn is
+ * started in this host) and `drain()` (what is attached to the next
+ * interaction when nothing can wake it).
+ */
+
+import { EventEmitter } from "node:events";
+import { spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { basename } from "node:path";
+import { log, registerSecret } from "../log.js";
+import { projectDir, socketPath } from "../paths.js";
+import { generateIdentity, identityFromSecret, type Identity } from "../crypto/keys.js";
+import { dmKey, encodeMeta, grpKey, isSealed, open, seal, signEnvelope, verifyEnvelopeSig, verifyMeta } from "../crypto/seal.js";
+import {
+  newEnvelope,
+  parseEnvelope,
+  receiptEnvelope,
+  stateEnvelope,
+  STATUSES,
+  type Envelope,
+  type PeerState,
+  type Priority,
+  type ReceiptStage,
+  type Reference,
+} from "../protocol/envelope.js";
+import { formatInvite, newClusterSecret, parseInvite } from "../protocol/invite.js";
+import { ClusterLink, type Frame, type LinkTiming } from "../net/link.js";
+import { createCluster, relayBase } from "../net/relay-api.js";
+import { deleteSecret, getSecret, putSecret, secretAccount, type MembershipSecret } from "../store/secrets.js";
+import { Store, type InboxRow, type MembershipRow, type OutboxRow } from "../store/db.js";
+import { nowSecs, unb64u } from "../util/enc.js";
+import {
+  DEFAULT_LIMITS,
+  DEFAULT_TIMING,
+  DEFAULT_TRUST_PRIVATE,
+  framePeerMessage,
+  isTrustLevel,
+  requiredLevel,
+  trustRank,
+  wakes,
+  type Limits,
+  type Timing,
+  type TrustLevel,
+} from "./policy.js";
+
+export interface WakeItem {
+  cluster: string;
+  agent: string;
+  id: string;
+  peer: string;
+  thread: string;
+}
+export interface WakeBatch {
+  text: string;
+  items: WakeItem[];
+}
+/** How this host starts a turn. `deliver` resolves true only when the host confirmed the injection. */
+export interface Waker {
+  name: string;
+  ready(): boolean;
+  deliver(batch: WakeBatch): Promise<boolean>;
+}
+
+export interface Peer {
+  agent: string;
+  did: string | null;
+  pk: string | null;
+  kind: string;
+  verified: boolean;
+  online: boolean;
+  state?: PeerState;
+  key?: Buffer;
+}
+
+class Member {
+  peers = new Map<string, Peer>();
+  /** One entry per frame written, in order: the relay answers each with one `ack` or `error`. */
+  acks: (string | null)[] = [];
+  stateSent = new Map<string, number>();
+  stateDue = new Map<string, NodeJS.Timeout>();
+  /** Frames that failed to open or to validate. Never shown to a model. */
+  dropped = 0;
+  secretBytes: Buffer;
+  grp: Buffer;
+  constructor(public row: MembershipRow, public secret: MembershipSecret, public id: Identity, public link: ClusterLink) {
+    this.secretBytes = unb64u(secret.secret);
+    this.grp = grpKey(this.secretBytes, row.cluster);
+  }
+  get cluster(): string {
+    return this.row.cluster;
+  }
+  get agent(): string {
+    return this.row.agent;
+  }
+}
+
+export interface RuntimeOptions {
+  project?: string;
+  kind?: string;
+  store?: Store;
+  limits?: Partial<Limits>;
+  timing?: Partial<Timing>;
+  linkTiming?: Partial<LinkTiming>;
+  relay?: string;
+}
+
+export interface SendArgs {
+  cluster?: string;
+  to?: string;
+  broadcast?: boolean;
+  text: string;
+  type?: string;
+  reply_to?: string;
+  thread?: string;
+  priority?: Priority;
+  requires_response?: boolean;
+  references?: Reference[];
+  project?: string;
+  plain?: boolean;
+  expires_in?: number;
+}
+
+export class RuntimeError extends Error {
+  constructor(public code: string, message: string) {
+    super(message);
+  }
+}
+
+const NAME = /^[a-z0-9][a-z0-9_.-]{0,62}$/;
+
+export function ancestors(pid: number = process.pid, depth = 8): number[] {
+  const out: number[] = [];
+  let cur = pid;
+  for (let i = 0; i < depth; i++) {
+    const r = spawnSync("ps", ["-o", "ppid=", "-p", String(cur)], { encoding: "utf8" });
+    const p = Number((r.stdout || "").trim());
+    if (!p || p <= 1) break;
+    out.push(p);
+    cur = p;
+  }
+  return out;
+}
+
+export interface RuntimeEvents {
+  inbox: [cluster: string, id: string];
+  delivery: [id: string, state: string];
+  roster: [cluster: string];
+  link: [cluster: string, state: string];
+}
+
+export class Runtime extends EventEmitter<RuntimeEvents> {
+  readonly store: Store;
+  readonly project: string;
+  readonly kind: string;
+  readonly instance = randomBytes(4).toString("hex");
+  readonly limits: Limits;
+  readonly timing: Timing;
+  readonly members = new Map<string, Member>();
+  own: PeerState = { status: "ready", can_receive: true, can_respond: true, availability: "ok" };
+  waker: Waker | null = null;
+  /** Host session bound to this runtime (Claude Code session id, Codex thread id). */
+  sessionId: string | null = null;
+  private ownStore: boolean;
+  private relay: string;
+  private linkTiming: Partial<LinkTiming>;
+  private activation = { active: false, startedAt: 0, lastAt: 0, maxHop: 0 };
+  private lastPersonAt = 0;
+  private rosterChanges: string[] = [];
+  private sweeper: NodeJS.Timeout | null = null;
+  private pumping = false;
+  private lastPurge = 0;
+  private stopped = false;
+
+  constructor(o: RuntimeOptions = {}) {
+    super();
+    this.project = projectDir(o.project);
+    this.kind = o.kind || process.env.MESHKORE_KIND || "mcp";
+    this.ownStore = !o.store;
+    this.store = o.store ?? new Store();
+    this.limits = { ...DEFAULT_LIMITS, ...(o.limits ?? {}) };
+    this.timing = { ...DEFAULT_TIMING, ...(o.timing ?? {}) };
+    this.linkTiming = o.linkTiming ?? {};
+    this.relay = relayBase(o.relay);
+  }
+
+  // ───────────────────────── lifecycle ─────────────────────────
+
+  /** Register this process, take its identities and dial their clusters. */
+  start(controlSocket = ""): void {
+    this.store.registerRuntime({
+      instance: this.instance,
+      pid: process.pid,
+      ancestors: JSON.stringify(ancestors()),
+      project: this.project,
+      kind: this.kind,
+      socket: controlSocket,
+      session_id: null,
+      waiter: 0,
+      started_at: Date.now(),
+    });
+    const rows = this.store.memberships(this.project, this.kind);
+    const primaries = rows.filter((r) => r.base_agent === r.agent);
+    for (const p of primaries) {
+      const row = this.takeIdentity(p, rows);
+      if (row) this.connect(row);
+    }
+    this.sweeper = setInterval(() => this.sweep(), this.timing.sweepMs);
+    this.sweeper.unref();
+  }
+
+  /**
+   * One identity per live session. A second session of the same client in the
+   * same project gets its own handle and keys (`name-2`), so the two never
+   * share an inbox or a socket.
+   */
+  private takeIdentity(primary: MembershipRow, all: MembershipRow[]): MembershipRow | null {
+    const family = [primary, ...all.filter((r) => r.cluster === primary.cluster && r.base_agent === primary.agent && r.agent !== primary.agent)];
+    for (const r of family) if (this.store.claim(r.cluster, r.agent, this.instance)) return r;
+    const base = getSecret(secretAccount(primary.cluster, primary.agent));
+    if (!base) return null;
+    for (let n = 2; n < 100; n++) {
+      const agent = `${primary.agent}-${n}`;
+      if (this.store.membership(primary.cluster, agent)) continue;
+      const id = generateIdentity();
+      putSecret(secretAccount(primary.cluster, agent), { token: base.token, secret: base.secret, ed: id.secret.ed, x: id.secret.x });
+      const row: MembershipRow = { ...primary, agent, did: id.did, pk: id.pk, created_at: Date.now() };
+      this.store.putMembership(row);
+      if (this.store.claim(row.cluster, row.agent, this.instance)) return row;
+    }
+    return null;
+  }
+
+  private connect(row: MembershipRow): Member | null {
+    const secret = getSecret(secretAccount(row.cluster, row.agent));
+    if (!secret) {
+      log("warn", "membership has no stored secret; join again", { cluster: row.cluster, agent: row.agent });
+      return null;
+    }
+    const id = identityFromSecret({ ed: secret.ed, x: secret.x });
+    const secretBytes = unb64u(secret.secret);
+    const link = new ClusterLink({
+      base: row.relay,
+      cluster: row.cluster,
+      token: secret.token,
+      agent: row.agent,
+      did: id.did,
+      meta: encodeMeta(secretBytes, row.agent, id.did, id.pk, row.kind),
+      timing: this.linkTiming,
+    });
+    const m = new Member(row, secret, id, link);
+    this.members.set(row.cluster, m);
+    this.store.run("UPDATE peers SET online=0 WHERE cluster=? AND agent=?", m.cluster, m.agent);
+    link.on("frame", (f) => {
+      try {
+        this.onFrame(m, f);
+      } catch (e) {
+        log("error", "frame handling failed", { err: (e as Error).message });
+      }
+    });
+    link.on("state", (state, detail) => {
+      if (state !== "ready") {
+        m.acks = [];
+        for (const p of m.peers.values()) p.online = false;
+      }
+      if (state === "refused") this.store.notice(m.cluster, m.agent, `Cluster ${row.name || m.cluster} refused the connection (${detail}). Join again with a valid invite.`);
+      this.emit("link", m.cluster, state);
+    });
+    link.start();
+    return m;
+  }
+
+  /** Resolve once every link is ready or refused, or after `ms`. */
+  async settle(ms: number): Promise<void> {
+    const pending = (): boolean => [...this.members.values()].some((m) => m.link.state === "connecting" || m.link.state === "idle");
+    const until = Date.now() + ms;
+    while (pending() && Date.now() < until) await new Promise((r) => setTimeout(r, 25));
+    // Presence frames follow `ready`; give them one beat.
+    if (this.members.size) await new Promise((r) => setTimeout(r, 30));
+  }
+
+  stop(): void {
+    if (this.stopped) return;
+    this.stopped = true;
+    if (this.sweeper) clearInterval(this.sweeper);
+    for (const m of this.members.values()) {
+      for (const t of m.stateDue.values()) clearTimeout(t);
+      m.link.close();
+    }
+    this.members.clear();
+    try {
+      this.store.release(this.instance);
+    } catch {
+      /* store already closed */
+    }
+    if (this.ownStore) this.store.close();
+  }
+
+  // ───────────────────────── clusters ─────────────────────────
+
+  private member(cluster?: string): Member {
+    if (cluster) {
+      const m = this.members.get(cluster) ?? [...this.members.values()].find((x) => x.row.name === cluster);
+      if (!m) throw new RuntimeError("NOT_A_MEMBER", `this session is not in cluster '${cluster}'`);
+      return m;
+    }
+    if (this.members.size === 1) return [...this.members.values()][0] as Member;
+    if (!this.members.size) throw new RuntimeError("NO_CLUSTER", "this session is not in any cluster yet: use cluster create or cluster join");
+    throw new RuntimeError("AMBIGUOUS_CLUSTER", `several clusters are joined; pass cluster (one of: ${[...this.members.keys()].join(", ")})`);
+  }
+
+  defaultAgentName(): string {
+    const dir = basename(this.project).toLowerCase().replace(/[^a-z0-9_.-]+/g, "-").replace(/^[^a-z0-9]+/, "").slice(0, 40) || "agent";
+    const kind = this.kind === "claude-code" ? "claude" : this.kind;
+    return `${kind}-${dir}`.slice(0, 63);
+  }
+
+  private admit(cluster: string, token: string, secret: string, agentName: string | undefined, name: string | null, admin?: string): Member {
+    const agent = (agentName || this.defaultAgentName()).toLowerCase();
+    if (!NAME.test(agent)) throw new RuntimeError("BAD_NAME", "agent name must be lowercase letters, digits, '-', '_' or '.', starting with a letter or digit");
+    if (this.members.has(cluster)) throw new RuntimeError("ALREADY_JOINED", `this session is already in cluster ${cluster} as ${this.members.get(cluster)?.agent}`);
+    const taken = this.store.membership(cluster, agent);
+    if (taken && (taken.project !== this.project || taken.kind !== this.kind))
+      throw new RuntimeError("NAME_TAKEN", `'${agent}' is already used on this machine by another project or client in this cluster; choose another name`);
+    registerSecret(token, secret, admin);
+    let row = taken;
+    if (!row) {
+      const id = generateIdentity();
+      const stored: MembershipSecret & { admin?: string } = { token, secret, ed: id.secret.ed, x: id.secret.x };
+      if (admin) stored.admin = admin;
+      putSecret(secretAccount(cluster, agent), stored);
+      row = { cluster, agent, base_agent: agent, project: this.project, kind: this.kind, relay: this.relay, name, did: id.did, pk: id.pk, created_at: Date.now() };
+      this.store.putMembership(row);
+    }
+    if (!this.store.claim(cluster, agent, this.instance)) throw new RuntimeError("NAME_TAKEN", `'${agent}' is in use by another live session`);
+    const m = this.connect(row);
+    if (!m) throw new RuntimeError("NO_SECRET", "the membership's secret could not be read back");
+    return m;
+  }
+
+  /** Create a private cluster on the relay. The secret is generated here and never sent to it. */
+  async createCluster(name: string, agentName?: string): Promise<{ cluster: string; agent: string; invite: string }> {
+    const created = await createCluster(this.relay, name || "team");
+    const secret = newClusterSecret();
+    const m = this.admit(created.cluster_id, created.token, secret, agentName, name || null, created.admin_token);
+    return { cluster: m.cluster, agent: m.agent, invite: formatInvite({ cluster: created.cluster_id, token: created.token, secret }) };
+  }
+
+  join(invite: string, agentName?: string): { cluster: string; agent: string } {
+    const i = parseInvite(invite);
+    const m = this.admit(i.cluster, i.token, i.secret, agentName, null);
+    return { cluster: m.cluster, agent: m.agent };
+  }
+
+  /** The invite of a joined cluster, to hand to another agent. */
+  invite(cluster?: string): string {
+    const m = this.member(cluster);
+    return formatInvite({ cluster: m.cluster, token: m.secret.token, secret: m.secret.secret });
+  }
+
+  leave(cluster?: string): { cluster: string; agent: string } {
+    const m = this.member(cluster);
+    for (const t of m.stateDue.values()) clearTimeout(t);
+    m.link.close();
+    this.members.delete(m.cluster);
+    deleteSecret(secretAccount(m.cluster, m.agent));
+    this.store.deleteMembership(m.cluster, m.agent);
+    return { cluster: m.cluster, agent: m.agent };
+  }
+
+  trust(m: Member, peer: string): TrustLevel {
+    const l = this.store.trustOf(m.cluster, peer);
+    return isTrustLevel(l) ? l : DEFAULT_TRUST_PRIVATE;
+  }
+
+  peersOf(cluster?: string): Record<string, unknown>[] {
+    const m = this.member(cluster);
+    return [...m.peers.values()]
+      .filter((p) => p.online)
+      .map((p) => ({
+        agent: p.agent,
+        kind: p.kind,
+        secure: p.verified,
+        status: !p.verified ? "plain-text member" : (p.state?.status ?? "connected"),
+        ...(p.state?.role ? { role: p.state.role } : {}),
+        ...(p.state?.task ? { task: p.state.task } : {}),
+        ...(p.state?.capabilities?.length ? { capabilities: p.state.capabilities } : {}),
+        ...(p.state?.model ? { model: p.state.model } : {}),
+        ...(p.state?.availability && p.state.availability !== "ok" ? { availability: p.state.availability } : {}),
+        trust: this.trust(m, p.agent),
+      }));
+  }
+
+  clusters(): Record<string, unknown>[] {
+    return [...this.members.values()].map((m) => {
+      const online = [...m.peers.values()].filter((p) => p.online);
+      return {
+        cluster: m.cluster,
+        ...(m.row.name ? { name: m.row.name } : {}),
+        me: m.agent,
+        link: m.link.state,
+        ...(m.link.detail ? { detail: m.link.detail } : {}),
+        peers_online: online.length,
+        secure_peers: online.filter((p) => p.verified).length,
+        ...(m.link.state === "ready" && !m.link.features.includes("meta")
+          ? { note: "this meeting point does not relay capability metadata: no peer can be verified, so only plain text is possible" }
+          : {}),
+        waiting_to_send: this.store.unconfirmed(m.cluster, m.agent).length,
+        unread: this.store.get<{ n: number }>("SELECT COUNT(*) n FROM inbox WHERE cluster=? AND agent=? AND surfaced_at IS NULL", m.cluster, m.agent)?.n ?? 0,
+        ...(m.dropped ? { dropped_frames: m.dropped } : {}),
+      };
+    });
+  }
+
+  // ───────────────────────── frames in ─────────────────────────
+
+  private onFrame(m: Member, f: Frame): void {
+    switch (f.kind) {
+      case "ready": {
+        m.acks = [];
+        for (const p of m.peers.values()) p.online = false;
+        const roster = new Map<string, { did?: unknown; meta?: unknown }>();
+        if (Array.isArray(f.roster)) for (const r of f.roster as { agent?: unknown; did?: unknown; meta?: unknown }[]) if (typeof r?.agent === "string") roster.set(r.agent, r);
+        const online = Array.isArray(f.online) ? (f.online as unknown[]).filter((x): x is string => typeof x === "string") : [];
+        for (const name of new Set([...online, ...roster.keys()])) {
+          if (name === m.agent) continue;
+          const r = roster.get(name);
+          this.presence(m, name, typeof r?.did === "string" ? r.did : null, r?.meta, true, true);
+        }
+        this.emit("roster", m.cluster);
+        return;
+      }
+      case "presence": {
+        if (typeof f.agent !== "string" || f.agent === m.agent) return;
+        this.presence(m, f.agent, typeof f.did === "string" ? f.did : null, f.meta, f.status === "online", false);
+        this.emit("roster", m.cluster);
+        return;
+      }
+      case "message":
+        return this.onMessage(m, f);
+      case "ack":
+        return this.onAck(m, typeof f.delivered === "number" ? f.delivered : 0);
+      case "error":
+        log("warn", "the meeting point reported an error", { cluster: m.cluster, detail: String(f.detail ?? "") });
+        return this.onAck(m, 0);
+      default:
+        return;
+    }
+  }
+
+  private presence(m: Member, name: string, did: string | null, meta: unknown, online: boolean, initial: boolean): void {
+    const prev = m.peers.get(name);
+    if (!online) {
+      if (prev?.online) {
+        prev.online = false;
+        this.rosterChanges.push(`${name} went offline`);
+      }
+      this.store.run("UPDATE peers SET online=0 WHERE cluster=? AND agent=? AND peer=?", m.cluster, m.agent, name);
+      return;
+    }
+    const v = verifyMeta(m.secretBytes, name, did, meta);
+    const peer: Peer = {
+      agent: name,
+      did,
+      pk: v?.pk ?? null,
+      kind: v?.kind ?? "plain",
+      verified: !!v,
+      online: true,
+      // Keep the last state only across a reconnect of the same key.
+      state: prev && v && prev.pk === v.pk ? prev.state : undefined,
+    };
+    m.peers.set(name, peer);
+    if (!prev?.online && !initial) this.rosterChanges.push(`${name} (${peer.kind}) came online${peer.verified ? "" : " as a plain-text member"}`);
+    this.store.run(
+      "INSERT OR REPLACE INTO peers(cluster,agent,peer,did,pk,kind,verified,online,state,seen_at) VALUES(?,?,?,?,?,?,?,1,?,?)",
+      m.cluster, m.agent, name, did, peer.pk, peer.kind, peer.verified ? 1 : 0, peer.state ? JSON.stringify(peer.state) : null, Date.now(),
+    );
+    if (peer.verified) {
+      this.queueState(m, name);
+      this.flushPeer(m, name);
+    }
+  }
+
+  private keyFor(m: Member, p: Peer): Buffer {
+    if (!p.key) p.key = dmKey(m.secret.x, p.pk as string, m.secretBytes);
+    return p.key;
+  }
+
+  private onMessage(m: Member, f: Frame): void {
+    const from = typeof f.from === "string" ? f.from : "";
+    if (!from || from === m.agent) return;
+    const payload = f.payload;
+    if (!isSealed(payload)) return this.onPlain(m, from, payload, f);
+    const peer = m.peers.get(from);
+    if (!peer?.verified || !peer.did || payload.s !== peer.did) return void m.dropped++;
+    let text: string | null;
+    if (payload.k === "dm") {
+      // A dm is for exactly one handle, and the additional data binds it to that handle.
+      if (f.to !== m.agent) return void m.dropped++;
+      text = open(this.keyFor(m, peer), payload, m.agent);
+    } else text = open(m.grp, payload, "*");
+    if (text === null) return void m.dropped++;
+    const env = parseEnvelope(text);
+    if (!env || env.from !== from) return void m.dropped++;
+    if (payload.k === "grp" && !verifyEnvelopeSig(peer.did, env as unknown as Record<string, unknown>)) return void m.dropped++;
+    if (env.type === "receipt") {
+      if (payload.k === "dm") this.onReceipt(m, from, env);
+      return;
+    }
+    if (env.type === "state") return this.onState(m, peer, env);
+    this.onPeerMessage(m, peer, env, payload.k);
+  }
+
+  /** A plain-text member's message: shown as such, never encrypted, never wakes. */
+  private onPlain(m: Member, from: string, payload: unknown, f: Frame): void {
+    if (trustRank(this.trust(m, from)) < trustRank("receive")) return;
+    let text = "";
+    if (typeof payload === "string") text = payload;
+    else if (payload && typeof payload === "object") {
+      const o = payload as Record<string, unknown>;
+      // A sealed-looking frame from an unverified sender is not text: drop it.
+      if (o.mk !== undefined) return void m.dropped++;
+      const t = ["text", "message", "msg", "content"].map((k) => o[k]).find((x) => typeof x === "string");
+      text = typeof t === "string" ? t : JSON.stringify(payload);
+    }
+    if (!text) return;
+    const env = newEnvelope({ from, type: "message", text: text.slice(0, 32_000) });
+    this.store.putInbox({
+      cluster: m.cluster, agent: m.agent, id: env.id, peer: from, thread: env.thread, type: "message",
+      k: typeof f.to === "string" ? "plain-dm" : "plain", envelope: JSON.stringify(env), received_at: Date.now(),
+      wake: 0, delivered_at: null, surfaced_at: null, receipt: null, receipt_reason: null,
+    });
+    this.emit("inbox", m.cluster, env.id);
+  }
+
+  private onState(m: Member, peer: Peer, env: Envelope): void {
+    const s = env.state;
+    if (!s || typeof s !== "object" || !(STATUSES as readonly string[]).includes(s.status)) return;
+    const before = peer.state?.status;
+    const task = peer.state?.task;
+    peer.state = {
+      status: s.status,
+      role: typeof s.role === "string" ? s.role.slice(0, 80) : undefined,
+      task: typeof s.task === "string" ? s.task.slice(0, 200) : undefined,
+      model: typeof s.model === "string" ? s.model.slice(0, 80) : undefined,
+      capabilities: Array.isArray(s.capabilities) ? s.capabilities.filter((c) => typeof c === "string").slice(0, 12).map((c) => c.slice(0, 40)) : undefined,
+      can_receive: s.can_receive !== false,
+      can_respond: s.can_respond !== false,
+      availability: s.availability === "low" || s.availability === "no" ? s.availability : "ok",
+    };
+    this.store.run("UPDATE peers SET state=?, seen_at=? WHERE cluster=? AND agent=? AND peer=?", JSON.stringify(peer.state), Date.now(), m.cluster, m.agent, peer.agent);
+    if (before !== peer.state.status || task !== peer.state.task)
+      this.rosterChanges.push(`${peer.agent} is ${peer.state.status}${peer.state.task ? `: ${peer.state.task}` : ""}`);
+    this.emit("roster", m.cluster);
+  }
+
+  private onReceipt(m: Member, from: string, env: Envelope): void {
+    if (!env.reply_to) return;
+    const row = this.store.outbox(env.reply_to);
+    if (!row || row.cluster !== m.cluster || row.agent !== m.agent || row.peer !== from) return;
+    let state: string | null = null;
+    if (env.stage === "runtime") state = "received_by_runtime";
+    else if (env.stage === "session") state = "accepted_by_session";
+    else if (env.stage === "refused" || env.stage === "failed") state = "failed";
+    if (!state) return;
+    const reason = state === "failed" ? `${env.stage}:${typeof env.reason === "string" ? env.reason.slice(0, 60) : "unspecified"}` : null;
+    if (!this.store.advance(row.id, state, reason)) return;
+    if (state === "failed") {
+      const why =
+        env.reason === "limit" ? "the thread reached a limit on autonomous exchanges; a person has to continue it"
+        : env.reason === "trust_level" ? "this peer does not accept that kind of request from you"
+        : env.reason === "expired" ? "it arrived after it expired"
+        : env.reason === "project" ? "it was addressed to another project"
+        : "the peer's session could not take it";
+      if (env.reason === "limit") this.store.setThreadStatus(m.cluster, m.agent, row.thread, "stopped");
+      this.store.notice(m.cluster, m.agent, `${from} did not deliver message ${row.id} (thread ${row.thread}): ${why}.`);
+    }
+    this.emit("delivery", row.id, state);
+  }
+
+  private onAck(m: Member, delivered: number): void {
+    const id = m.acks.shift();
+    if (!id) return;
+    if (delivered >= 1) {
+      if (this.store.advance(id, "relay_acknowledged")) this.emit("delivery", id, "relay_acknowledged");
+    } else {
+      // Nobody was there: back to the outbox, to go again when the peer returns.
+      this.store.run("UPDATE outbox SET state='queued', next_at=NULL, updated_at=? WHERE id=? AND state='sent' AND k='dm'", Date.now(), id);
+    }
+  }
+
+  private refusedStub(m: Member, peer: Peer, env: Envelope, k: string, reason: string): void {
+    const stub: Envelope = { ...env, text: undefined, references: undefined };
+    this.store.putInbox({
+      cluster: m.cluster, agent: m.agent, id: env.id, peer: peer.agent, thread: env.thread, type: env.type, k,
+      envelope: JSON.stringify(stub), received_at: Date.now(), wake: 0, delivered_at: null, surfaced_at: Date.now(),
+      receipt: "refused", receipt_reason: reason,
+    });
+  }
+
+  private onPeerMessage(m: Member, peer: Peer, env: Envelope, k: "dm" | "grp"): void {
+    const dm = k === "dm";
+    const seen = this.store.inboxRow(m.cluster, m.agent, env.id);
+    if (seen) {
+      // A duplicate is answered with the same receipt and never delivered again.
+      if (dm && seen.receipt) this.sendReceipt(m, peer, env.id, env.thread, seen.receipt as ReceiptStage, seen.receipt_reason ?? undefined);
+      return;
+    }
+    const level = this.trust(m, peer.agent);
+    const refuse = (reason: string): void => {
+      this.refusedStub(m, peer, env, k, reason);
+      if (dm) this.sendReceipt(m, peer, env.id, env.thread, "refused", reason);
+    };
+    if (env.expires_at <= nowSecs()) return refuse("expired");
+    const label = basename(this.project);
+    if (env.project && env.project !== label) return refuse("project");
+    if (trustRank(level) < trustRank("receive")) return refuse("trust_level");
+    if (trustRank(level) < trustRank(requiredLevel(env.type))) {
+      this.store.notice(m.cluster, m.agent, `${peer.agent} sent a ${env.type}, which its trust level (${level}) does not allow; it was refused. Raise the level only if you want this peer to hand you that kind of work.`);
+      return refuse("trust_level");
+    }
+
+    if (env.hop <= 1 && this.store.threadStatus(m.cluster, m.agent, env.thread) === "stopped") this.store.setThreadStatus(m.cluster, m.agent, env.thread, "open");
+    this.store.touchThread(m.cluster, m.agent, env.thread, peer.agent, env.hop, env.text);
+    if (dm && env.reply_to) {
+      const o = this.store.outbox(env.reply_to);
+      if (o && o.cluster === m.cluster && o.agent === m.agent && o.peer === peer.agent && this.store.advance(o.id, "responded")) this.emit("delivery", o.id, "responded");
+    }
+    if (dm && env.type === "progress") {
+      const o = this.store.get<OutboxRow>(
+        "SELECT * FROM outbox WHERE cluster=? AND agent=? AND peer=? AND thread=? ORDER BY created_at DESC LIMIT 1",
+        m.cluster, m.agent, peer.agent, env.thread,
+      );
+      if (o && this.store.advance(o.id, "processing")) this.emit("delivery", o.id, "processing");
+    }
+
+    let wake = 0;
+    let receipt: ReceiptStage = "runtime";
+    let reason: string | null = null;
+    if (dm && wakes(env) && trustRank(level) >= trustRank("communicate")) {
+      const stopped = this.store.threadStatus(m.cluster, m.agent, env.thread) === "stopped";
+      if (env.hop >= this.limits.hopLimit || stopped) {
+        receipt = "refused";
+        reason = "limit";
+        if (!stopped) {
+          this.store.setThreadStatus(m.cluster, m.agent, env.thread, "stopped");
+          this.store.notice(
+            m.cluster, m.agent,
+            `Thread ${env.thread} with ${peer.agent} reached ${env.hop} autonomous exchanges (limit ${this.limits.hopLimit}) and was stopped. It will not wake this session again until a person continues it.`,
+          );
+        }
+      } else wake = 1;
+    }
+    this.store.putInbox({
+      cluster: m.cluster, agent: m.agent, id: env.id, peer: peer.agent, thread: env.thread, type: env.type, k,
+      envelope: JSON.stringify(env), received_at: Date.now(), wake, delivered_at: null, surfaced_at: null,
+      receipt: dm ? receipt : null, receipt_reason: reason,
+    });
+    if (dm) {
+      this.sendReceipt(m, peer, env.id, env.thread, "runtime");
+      if (receipt === "refused") this.sendReceipt(m, peer, env.id, env.thread, "refused", reason ?? undefined);
+    }
+    this.emit("inbox", m.cluster, env.id);
+    if (wake) void this.pumpWake();
+  }
+
+  // ───────────────────────── frames out ─────────────────────────
+
+  private write(m: Member, frame: unknown, outboxId: string | null): boolean {
+    if (!m.link.send(frame)) return false;
+    m.acks.push(outboxId);
+    return true;
+  }
+
+  private sendSealed(m: Member, peer: Peer, env: Envelope, outboxId: string | null): boolean {
+    // Never a sealed frame to a member that has not proved the cluster secret,
+    // and never a dm without its recipient: a meeting point may broadcast it.
+    if (!peer.verified || !peer.online || !peer.pk || !peer.agent) return false;
+    const payload = seal(this.keyFor(m, peer), "dm", m.id.did, peer.agent, JSON.stringify(env));
+    return this.write(m, { to: peer.agent, payload }, outboxId);
+  }
+
+  private sendReceipt(m: Member, peer: Peer, id: string, thread: string, stage: ReceiptStage, reason?: string): void {
+    this.sendSealed(m, peer, receiptEnvelope(m.agent, id, thread, stage, reason), null);
+  }
+
+  private queueState(m: Member, peerName: string): void {
+    const last = m.stateSent.get(peerName) ?? 0;
+    const wait = last + this.limits.stateMinMs - Date.now();
+    if (wait <= 0) return this.sendState(m, peerName);
+    if (m.stateDue.has(peerName)) return; // the pending one will carry the latest state
+    const t = setTimeout(() => {
+      m.stateDue.delete(peerName);
+      this.sendState(m, peerName);
+    }, wait);
+    t.unref();
+    m.stateDue.set(peerName, t);
+  }
+
+  private sendState(m: Member, peerName: string): void {
+    const peer = m.peers.get(peerName);
+    if (!peer?.verified || !peer.online) return;
+    if (this.sendSealed(m, peer, stateEnvelope(m.agent, this.own), null)) m.stateSent.set(peerName, Date.now());
+  }
+
+  getState(): PeerState {
+    return { ...this.own };
+  }
+
+  /** Change this agent's own state; every capable peer hears of it, rate-limited. */
+  setState(patch: Partial<PeerState>): PeerState {
+    const next = { ...this.own, ...patch };
+    if (!(STATUSES as readonly string[]).includes(next.status)) throw new RuntimeError("BAD_STATUS", `status must be one of: ${STATUSES.join(", ")}`);
+    if (next.task !== undefined) next.task = String(next.task).split("\n")[0]?.slice(0, 200);
+    if (JSON.stringify(next) === JSON.stringify(this.own)) return this.getState();
+    this.own = next;
+    for (const m of this.members.values()) for (const p of m.peers.values()) if (p.verified && p.online) this.queueState(m, p.agent);
+    return this.getState();
+  }
+
+  private transmit(m: Member, row: OutboxRow): boolean {
+    const peer = m.peers.get(row.peer);
+    if (!peer) return false;
+    const env = JSON.parse(row.envelope) as Envelope;
+    if (!this.sendSealed(m, peer, env, row.id)) return false;
+    const attempts = row.attempts + 1;
+    const delay = this.timing.retryMs[attempts - 1];
+    this.store.run(
+      "UPDATE outbox SET state=CASE WHEN state='queued' THEN 'sent' ELSE state END, attempts=?, next_at=?, updated_at=? WHERE id=?",
+      attempts, delay !== undefined ? Date.now() + delay : null, Date.now(), row.id,
+    );
+    if (row.state === "queued") this.emit("delivery", row.id, "sent");
+    return true;
+  }
+
+  /** The peer is back: everything its runtime has not confirmed goes again. */
+  private flushPeer(m: Member, peerName: string): void {
+    const now = nowSecs();
+    for (const row of this.store.unconfirmed(m.cluster, m.agent, peerName)) if (row.expires_at > now) this.transmit(m, row);
+  }
+
+  /**
+   * `hop` for a message this session is about to send: 1 when a person stands
+   * behind it, the answered message's hop + 1 when the agent answers on its own.
+   */
+  private hopFor(m: Member, replyTo: InboxRow | undefined, thread: string | undefined): number {
+    const at = (r: InboxRow): number => r.delivered_at ?? r.surfaced_at ?? r.received_at;
+    let basis = replyTo;
+    if (!basis && thread)
+      basis = this.store.get<InboxRow>("SELECT * FROM inbox WHERE cluster=? AND agent=? AND thread=? AND receipt IS NOT 'refused' ORDER BY received_at DESC LIMIT 1", m.cluster, m.agent, thread);
+    if (basis) return this.lastPersonAt > at(basis) ? 1 : (JSON.parse(basis.envelope) as Envelope).hop + 1;
+    if (this.activation.active && this.lastPersonAt < this.activation.startedAt) return this.activation.maxHop + 1;
+    return 1;
+  }
+
+  send(a: SendArgs): Record<string, unknown> {
+    const m = this.member(a.cluster);
+    if (typeof a.text !== "string" || !a.text.trim()) throw new RuntimeError("NO_TEXT", "text is required");
+    const type = a.type ?? (a.reply_to ? "response" : "message");
+    if (type === "receipt" || type === "state") throw new RuntimeError("BAD_TYPE", `'${type}' is sent by the runtime, not by an agent`);
+
+    let reply: InboxRow | undefined;
+    let to = a.to;
+    let thread = a.thread;
+    if (a.reply_to) {
+      reply = this.store.inboxRow(m.cluster, m.agent, a.reply_to);
+      if (!reply) throw new RuntimeError("UNKNOWN_MESSAGE", `no received message with id ${a.reply_to}`);
+      to = to ?? reply.peer;
+      thread = thread ?? reply.thread;
+    }
+
+    if (a.broadcast) {
+      const capable = [...m.peers.values()].filter((p) => p.verified && p.online);
+      if (!capable.length) throw new RuntimeError("NO_PEERS", "no peer that can read an encrypted message is online; a broadcast is not kept for later");
+      const env = newEnvelope({ from: m.agent, type, text: a.text, thread, priority: a.priority, references: a.references, project: a.project, hop: this.hopFor(m, undefined, thread) });
+      env.sig = signEnvelope(m.secret.ed, env as unknown as Record<string, unknown>);
+      // Addressed to the capable members only, so a plain-text member never gets a sealed frame.
+      const frame = { to: capable.map((p) => p.agent), payload: seal(m.grp, "grp", m.id.did, "*", JSON.stringify(env)) };
+      if (!this.write(m, frame, env.id)) throw new RuntimeError("OFFLINE", "the cluster link is down; a broadcast is not kept for later");
+      this.store.putOutbox({
+        id: env.id, cluster: m.cluster, agent: m.agent, peer: "*", thread: env.thread, type, k: "grp", envelope: JSON.stringify(env),
+        state: "sent", reason: null, attempts: 1, next_at: null, expires_at: env.expires_at, created_at: Date.now(), updated_at: Date.now(),
+      });
+      return { id: env.id, thread: env.thread, state: "sent", recipients: capable.map((p) => p.agent) };
+    }
+
+    if (!to) throw new RuntimeError("NO_RECIPIENT", "to is required for a direct message");
+    if (to === m.agent) throw new RuntimeError("SELF", "that is this session's own name");
+    const peer = m.peers.get(to);
+    const level = this.trust(m, to);
+    if (trustRank(level) < trustRank("communicate")) throw new RuntimeError("TRUST_LEVEL", `the trust level of ${to} is '${level}': this session may not write to it`);
+
+    if (a.plain || (peer?.online && !peer.verified)) {
+      if (!a.plain) throw new RuntimeError("PLAIN_MEMBER", `${to} is a plain-text member: it cannot read encrypted messages. Pass plain: true to write to it unencrypted, through the relay in clear text.`);
+      if (!peer?.online) throw new RuntimeError("OFFLINE", `${to} is not online; plain text is not kept for later`);
+      if (!this.write(m, { to, payload: a.text }, null)) throw new RuntimeError("OFFLINE", "the cluster link is down");
+      return { state: "sent", to, plain: true, note: "plain text: unencrypted, no receipts, no retry" };
+    }
+
+    const since = Date.now() - 60_000;
+    const recent = this.store.get<{ n: number }>("SELECT COUNT(*) n FROM outbox WHERE cluster=? AND agent=? AND peer=? AND created_at>=?", m.cluster, m.agent, to, since)?.n ?? 0;
+    if (recent >= this.limits.sendsPerMinutePeer) throw new RuntimeError("RATE_LIMIT", `more than ${this.limits.sendsPerMinutePeer} messages a minute to ${to}; wait before sending again`);
+
+    const hop = this.hopFor(m, reply, thread);
+    if (thread && hop > 1 && this.store.threadStatus(m.cluster, m.agent, thread) === "stopped")
+      throw new RuntimeError("THREAD_STOPPED", `thread ${thread} was stopped after reaching the limit on autonomous exchanges; tell the person, who can continue it`);
+    if (hop > this.limits.hopLimit)
+      throw new RuntimeError("HOP_LIMIT", `this would be exchange ${hop} without a person on thread ${thread}; the limit is ${this.limits.hopLimit}. Tell the person instead of answering.`);
+
+    const env = newEnvelope({
+      from: m.agent, type, text: a.text, thread, reply_to: a.reply_to ?? null, priority: a.priority, references: a.references,
+      project: a.project, requires_response: a.requires_response ?? (type === "question" || type === "request" ? true : undefined), hop, expires_in: a.expires_in,
+    });
+    if (hop === 1 && thread) this.store.setThreadStatus(m.cluster, m.agent, thread, "open");
+    this.store.touchThread(m.cluster, m.agent, env.thread, to, hop, a.text);
+    const row: OutboxRow = {
+      id: env.id, cluster: m.cluster, agent: m.agent, peer: to, thread: env.thread, type, k: "dm", envelope: JSON.stringify(env),
+      state: "queued", reason: null, attempts: 0, next_at: null, expires_at: env.expires_at, created_at: Date.now(), updated_at: Date.now(),
+    };
+    this.store.putOutbox(row);
+    const sent = this.transmit(m, row);
+    return {
+      id: env.id,
+      thread: env.thread,
+      to,
+      hop,
+      state: sent ? "sent" : "queued",
+      ...(sent ? {} : { note: peer?.online ? "the link is reconnecting; it goes out as soon as it is back" : `${to} is offline; it is kept here and sent when ${to} returns, until it expires` }),
+    };
+  }
+
+  // ───────────────────────── timers ─────────────────────────
+
+  private sweep(): void {
+    if (this.stopped) return;
+    const now = Date.now();
+    const secs = nowSecs();
+    for (const m of this.members.values()) {
+      for (const row of this.store.unconfirmed(m.cluster, m.agent)) {
+        if (row.expires_at <= secs) {
+          this.store.run("UPDATE outbox SET state='expired', updated_at=? WHERE id=?", now, row.id);
+          if (row.k === "dm") this.store.notice(m.cluster, m.agent, `Message ${row.id} to ${row.peer} expired before its runtime confirmed it.`);
+          this.emit("delivery", row.id, "expired");
+          continue;
+        }
+        if (row.k !== "dm" || m.link.state !== "ready") continue;
+        const peer = m.peers.get(row.peer);
+        if (!peer?.online || !peer.verified) continue;
+        if (row.state === "queued") this.transmit(m, row);
+        else if (row.next_at !== null && row.next_at <= now) this.transmit(m, row);
+      }
+    }
+    if (now - this.lastPurge > 3600_000) {
+      this.lastPurge = now;
+      this.store.purge(this.timing.retentionSecs);
+    }
+    void this.pumpWake();
+  }
+
+  // ───────────────────────── waking and attaching ─────────────────────────
+
+  private frameRow(m: Member, r: InboxRow): string {
+    const env = JSON.parse(r.envelope) as Envelope;
+    const peer = m.peers.get(r.peer);
+    return framePeerMessage(env, {
+      peer: r.peer,
+      kind: peer?.kind ?? "unknown",
+      trust: this.trust(m, r.peer),
+      cluster: m.cluster,
+      clusterName: m.row.name,
+      plain: r.k.startsWith("plain"),
+      broadcast: r.k === "grp" || r.k === "plain",
+    });
+  }
+
+  private pendingWake(m: Member): InboxRow[] {
+    return this.store.all<InboxRow>("SELECT * FROM inbox WHERE cluster=? AND agent=? AND wake=1 ORDER BY received_at", m.cluster, m.agent);
+  }
+
+  private refuseLimit(m: Member, r: InboxRow, what: string): void {
+    this.store.run("UPDATE inbox SET wake=0, receipt='refused', receipt_reason='limit' WHERE cluster=? AND agent=? AND id=?", m.cluster, m.agent, r.id);
+    if (this.store.threadStatus(m.cluster, m.agent, r.thread) !== "stopped") {
+      this.store.setThreadStatus(m.cluster, m.agent, r.thread, "stopped");
+      this.store.notice(m.cluster, m.agent, `${what} Thread ${r.thread} with ${r.peer} was stopped; its messages are in the inbox and will not wake this session until a person continues it.`);
+    }
+    const peer = m.peers.get(r.peer);
+    if (peer) this.sendReceipt(m, peer, r.id, r.thread, "refused", "limit");
+  }
+
+  /** Start a turn for the messages that may wake this session, within the limits. */
+  async pumpWake(): Promise<void> {
+    if (this.stopped || this.pumping || !this.waker || this.activation.active || !this.waker.ready()) return;
+    if (Date.now() - this.activation.lastAt < this.limits.cooldownMs) return; // the sweep comes back; arrivals meanwhile are batched
+    this.pumping = true;
+    try {
+      const hourAgo = Date.now() - 3600_000;
+      const secs = nowSecs();
+      const chosen: { m: Member; r: InboxRow; env: Envelope }[] = [];
+      for (const m of this.members.values()) {
+        const rows = this.pendingWake(m);
+        if (!rows.length) continue;
+        const overSession = this.store.activationsSince(m.cluster, m.agent, hourAgo) >= this.limits.activationsPerHourSession;
+        for (const r of rows) {
+          const env = JSON.parse(r.envelope) as Envelope;
+          if (env.expires_at <= secs) {
+            this.store.run("UPDATE inbox SET wake=0, surfaced_at=?, receipt='refused', receipt_reason='expired' WHERE cluster=? AND agent=? AND id=?", Date.now(), m.cluster, m.agent, r.id);
+            const p = m.peers.get(r.peer);
+            if (p) this.sendReceipt(m, p, r.id, r.thread, "refused", "expired");
+          } else if (overSession) this.refuseLimit(m, r, `This session was woken ${this.limits.activationsPerHourSession} times in an hour, the limit.`);
+          else if (this.store.activationsSince(m.cluster, m.agent, hourAgo, r.peer) >= this.limits.activationsPerHourPeer)
+            this.refuseLimit(m, r, `${r.peer} woke this session ${this.limits.activationsPerHourPeer} times in an hour, the limit.`);
+          else chosen.push({ m, r, env });
+        }
+      }
+      if (!chosen.length) return;
+      const rank = (p: string): number => (p === "high" ? 0 : p === "normal" ? 1 : 2);
+      chosen.sort((a, b) => rank(a.env.priority) - rank(b.env.priority) || a.r.received_at - b.r.received_at);
+      const text = chosen.map((c) => this.frameRow(c.m, c.r)).join("\n\n");
+      const ok = await this.waker.deliver({ text, items: chosen.map((c) => ({ cluster: c.m.cluster, agent: c.m.agent, id: c.r.id, peer: c.r.peer, thread: c.r.thread })) });
+      if (!ok) return;
+      const now = Date.now();
+      this.activation = { active: true, startedAt: now, lastAt: now, maxHop: Math.max(...chosen.map((c) => c.env.hop)) };
+      const counted = new Set<string>();
+      for (const c of chosen) {
+        this.markDelivered(c.m, c.r);
+        for (const key of [`${c.m.cluster}|*`, `${c.m.cluster}|${c.r.peer}`]) {
+          if (counted.has(key)) continue;
+          counted.add(key);
+          this.store.activation(c.m.cluster, c.m.agent, key.split("|")[1] as string);
+        }
+      }
+    } finally {
+      this.pumping = false;
+    }
+  }
+
+  /** The host confirmed the injection: only now is `accepted_by_session` claimed. */
+  private markDelivered(m: Member, r: InboxRow): void {
+    const now = Date.now();
+    this.store.run("UPDATE inbox SET wake=2, delivered_at=?, surfaced_at=COALESCE(surfaced_at, ?), receipt='session' WHERE cluster=? AND agent=? AND id=?", now, now, m.cluster, m.agent, r.id);
+    const peer = m.peers.get(r.peer);
+    if (peer) this.sendReceipt(m, peer, r.id, r.thread, "session");
+  }
+
+  /** The host's turn is over: the next batch may go after the cooldown. */
+  activationEnded(): void {
+    if (!this.activation.active) return;
+    this.activation.active = false;
+    this.activation.lastAt = Date.now();
+  }
+
+  /** A person wrote in this session: what the agent sends next starts at hop 1. */
+  personPrompt(): void {
+    this.lastPersonAt = Date.now();
+  }
+
+  /** Is anything waiting that a turn could be started for? */
+  hasPendingWake(): boolean {
+    return [...this.members.values()].some((m) => this.pendingWake(m).length > 0);
+  }
+
+  /**
+   * What is attached to the next interaction: messages not yet shown, roster
+   * changes since the last one, and notices for the person. Attaching a
+   * message to a turn in progress is what a `session` receipt reports.
+   */
+  drain(max = 20): { messages: string[]; more: number; roster: string[]; notices: string[] } {
+    const messages: string[] = [];
+    const notices: string[] = [];
+    let more = 0;
+    for (const m of this.members.values()) {
+      const rows = this.store.all<InboxRow>("SELECT * FROM inbox WHERE cluster=? AND agent=? AND surfaced_at IS NULL ORDER BY received_at", m.cluster, m.agent);
+      for (const r of rows) {
+        if (messages.length >= max) {
+          more++;
+          continue;
+        }
+        messages.push(this.frameRow(m, r));
+        if (r.wake === 1) this.markDelivered(m, r);
+        else this.store.run("UPDATE inbox SET surfaced_at=? WHERE cluster=? AND agent=? AND id=?", Date.now(), m.cluster, m.agent, r.id);
+      }
+      notices.push(...this.store.takeNotices(m.cluster, m.agent));
+    }
+    const roster = this.rosterChanges.splice(0).slice(-12);
+    return { messages, more, roster, notices };
+  }
+
+  // ───────────────────────── reading ─────────────────────────
+
+  inbox(a: { cluster?: string; peer?: string; thread?: string; limit?: number; unread_only?: boolean }): Record<string, unknown>[] {
+    const m = this.member(a.cluster);
+    const where = ["cluster=?", "agent=?", "(receipt_reason IS NULL OR receipt_reason='limit')"];
+    const p: (string | number)[] = [m.cluster, m.agent];
+    if (a.peer) (where.push("peer=?"), p.push(a.peer));
+    if (a.thread) (where.push("thread=?"), p.push(a.thread));
+    if (a.unread_only) where.push("surfaced_at IS NULL");
+    const rows = this.store.all<InboxRow>(`SELECT * FROM inbox WHERE ${where.join(" AND ")} ORDER BY received_at DESC LIMIT ?`, ...p, Math.min(Math.max(a.limit ?? 20, 1), 100));
+    const now = Date.now();
+    return rows.reverse().map((r) => {
+      const e = JSON.parse(r.envelope) as Envelope;
+      if (r.surfaced_at === null) {
+        if (r.wake === 1) this.markDelivered(m, r);
+        else this.store.run("UPDATE inbox SET surfaced_at=? WHERE cluster=? AND agent=? AND id=?", now, m.cluster, m.agent, r.id);
+      }
+      return {
+        id: r.id, from: r.peer, trust: this.trust(m, r.peer), type: r.type, thread: r.thread, hop: e.hop, ts: e.ts,
+        ...(r.k !== "dm" ? { channel: r.k === "grp" ? "broadcast" : "plain text (unencrypted)" } : {}),
+        ...(e.reply_to ? { reply_to: e.reply_to } : {}),
+        ...(e.references ? { references: e.references } : {}),
+        ...(r.receipt_reason === "limit" ? { note: "did not wake this session: thread stopped at a limit" } : {}),
+        peer_text: e.text ?? "",
+      };
+    });
+  }
+
+  conversation(a: { cluster?: string; thread: string; limit?: number }): Record<string, unknown> {
+    const m = this.member(a.cluster);
+    const ins = this.store.all<InboxRow>("SELECT * FROM inbox WHERE cluster=? AND agent=? AND thread=? AND (receipt_reason IS NULL OR receipt_reason='limit')", m.cluster, m.agent, a.thread);
+    const outs = this.store.all<OutboxRow>("SELECT * FROM outbox WHERE cluster=? AND agent=? AND thread=?", m.cluster, m.agent, a.thread);
+    const items = [
+      ...ins.map((r) => {
+        const e = JSON.parse(r.envelope) as Envelope;
+        return { ts: e.ts, at: r.received_at, id: r.id, from: r.peer, type: r.type, hop: e.hop, peer_text: e.text ?? "" };
+      }),
+      ...outs.map((r) => {
+        const e = JSON.parse(r.envelope) as Envelope;
+        return { ts: e.ts, at: r.created_at, id: r.id, from: m.agent, to: r.peer, type: r.type, hop: e.hop, delivery: r.state, text: e.text ?? "" };
+      }),
+    ].sort((x, y) => x.at - y.at);
+    return { thread: a.thread, status: this.store.threadStatus(m.cluster, m.agent, a.thread), messages: items.slice(-(a.limit ?? 30)).map(({ at: _at, ...rest }) => rest) };
+  }
+
+  delivery(a: { cluster?: string; id?: string; limit?: number }): Record<string, unknown>[] {
+    const m = this.member(a.cluster);
+    const rows = a.id
+      ? this.store.all<OutboxRow>("SELECT * FROM outbox WHERE cluster=? AND agent=? AND id=?", m.cluster, m.agent, a.id)
+      : this.store.all<OutboxRow>("SELECT * FROM outbox WHERE cluster=? AND agent=? ORDER BY created_at DESC LIMIT ?", m.cluster, m.agent, Math.min(a.limit ?? 10, 50));
+    return rows.map((r) => ({ id: r.id, to: r.peer, type: r.type, thread: r.thread, state: r.state, ...(r.reason ? { reason: r.reason } : {}), attempts: r.attempts, expires_at: r.expires_at }));
+  }
+
+  pendingThreads(): Record<string, unknown>[] {
+    const out: Record<string, unknown>[] = [];
+    for (const m of this.members.values()) {
+      const rows = this.store.all<InboxRow>(
+        `SELECT i.* FROM inbox i WHERE i.cluster=? AND i.agent=? AND i.k='dm' AND i.receipt_reason IS NULL
+           AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.cluster=i.cluster AND o.agent=i.agent AND o.thread=i.thread AND o.created_at>i.received_at)
+         ORDER BY i.received_at DESC LIMIT 8`,
+        m.cluster, m.agent,
+      );
+      const seen = new Set<string>();
+      for (const r of rows) {
+        const e = JSON.parse(r.envelope) as Envelope;
+        if (seen.has(r.thread) || !(e.requires_response || e.type === "question" || e.type === "request")) continue;
+        seen.add(r.thread);
+        out.push({ thread: r.thread, from: r.peer, type: r.type, id: r.id, status: this.store.threadStatus(m.cluster, m.agent, r.thread) });
+      }
+    }
+    return out;
+  }
+}
+
+export function controlSocketFor(instance: string): string {
+  return socketPath("run", instance);
+}
