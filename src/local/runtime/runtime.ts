@@ -65,6 +65,8 @@ export interface Waker {
   name: string;
   ready(): boolean;
   deliver(batch: WakeBatch): Promise<boolean>;
+  /** False when the host gives no confirmation of the injection (the channel): no `session` receipt is claimed. */
+  confirms?: boolean;
   /** True when the last batch was folded into a turn a person started: a person stands behind the answer. */
   attended?(): boolean;
 }
@@ -929,7 +931,7 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
       this.activation = { active: true, startedAt: now, lastAt: now, maxHop: Math.max(...chosen.map((c) => c.env.hop)) };
       const counted = new Set<string>();
       for (const c of chosen) {
-        this.markDelivered(c.m, c.r);
+        this.markDelivered(c.m, c.r, this.waker.confirms !== false);
         for (const key of [`${c.m.cluster}|*`, `${c.m.cluster}|${c.r.peer}`]) {
           if (counted.has(key)) continue;
           counted.add(key);
@@ -943,11 +945,11 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
   }
 
   /** The host confirmed the injection: only now is `accepted_by_session` claimed. */
-  private markDelivered(m: Member, r: InboxRow): void {
+  private markDelivered(m: Member, r: InboxRow, confirmed = true): void {
     const now = Date.now();
-    this.store.run("UPDATE inbox SET wake=2, delivered_at=?, surfaced_at=COALESCE(surfaced_at, ?), receipt='session' WHERE cluster=? AND agent=? AND id=?", now, now, m.cluster, m.agent, r.id);
+    this.store.run("UPDATE inbox SET wake=2, delivered_at=?, surfaced_at=COALESCE(surfaced_at, ?), receipt=? WHERE cluster=? AND agent=? AND id=?", now, now, confirmed ? "session" : "runtime", m.cluster, m.agent, r.id);
     const peer = m.peers.get(r.peer);
-    if (peer) this.sendReceipt(m, peer, r.id, r.thread, "session");
+    if (peer && confirmed) this.sendReceipt(m, peer, r.id, r.thread, "session");
   }
 
   /** The host's turn is over: the next batch may go after the cooldown. */

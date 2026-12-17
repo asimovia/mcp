@@ -56,7 +56,10 @@ export async function launchCodex(a: Args): Promise<number> {
   }
   let stopping = false;
   const wire = async (client: AppServerClient): Promise<CodexWaker> => {
-    const w = new CodexWaker(rt, client, { model, cwd: project, cluster: m.cluster, agent: m.agent });
+    const w = new CodexWaker(rt, client, {
+      model, cwd: project, cluster: m.cluster, agent: m.agent,
+      approvalPolicy: flag(a, "approval-policy"), sandbox: flag(a, "sandbox"),
+    });
     await w.open();
     rt.waker = w;
     client.on("close", () => {

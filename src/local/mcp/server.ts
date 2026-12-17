@@ -55,6 +55,7 @@ export async function runLocalTool(rt: Runtime, name: string, args: Json): Promi
 /** The Claude Code channel (optional mode): push into the open session. No ack exists for it. */
 class ChannelWaker implements Waker {
   name = "claude-code channel";
+  confirms = false;
   constructor(private push: (method: string, params: Json) => void, private rt: Runtime) {}
   ready(): boolean {
     return true;

@@ -2342,7 +2342,7 @@ var Runtime = class extends EventEmitter3 {
       this.activation = { active: true, startedAt: now, lastAt: now, maxHop: Math.max(...chosen.map((c) => c.env.hop)) };
       const counted = /* @__PURE__ */ new Set();
       for (const c of chosen) {
-        this.markDelivered(c.m, c.r);
+        this.markDelivered(c.m, c.r, this.waker.confirms !== false);
         for (const key of [`${c.m.cluster}|*`, `${c.m.cluster}|${c.r.peer}`]) {
           if (counted.has(key))
             continue;
@@ -2357,11 +2357,11 @@ var Runtime = class extends EventEmitter3 {
     }
   }
   /** The host confirmed the injection: only now is `accepted_by_session` claimed. */
-  markDelivered(m, r) {
+  markDelivered(m, r, confirmed = true) {
     const now = Date.now();
-    this.store.run("UPDATE inbox SET wake=2, delivered_at=?, surfaced_at=COALESCE(surfaced_at, ?), receipt='session' WHERE cluster=? AND agent=? AND id=?", now, now, m.cluster, m.agent, r.id);
+    this.store.run("UPDATE inbox SET wake=2, delivered_at=?, surfaced_at=COALESCE(surfaced_at, ?), receipt=? WHERE cluster=? AND agent=? AND id=?", now, now, confirmed ? "session" : "runtime", m.cluster, m.agent, r.id);
     const peer = m.peers.get(r.peer);
-    if (peer)
+    if (peer && confirmed)
       this.sendReceipt(m, peer, r.id, r.thread, "session");
   }
   /** The host's turn is over: the next batch may go after the cooldown. */
@@ -3552,6 +3552,7 @@ var ChannelWaker = class {
     this.rt = rt;
   }
   name = "claude-code channel";
+  confirms = false;
   ready() {
     return true;
   }
@@ -3964,7 +3965,12 @@ var CodexWaker = class {
         log("warn", "mapped Codex thread could not be resumed; starting a new one", { err: e.message });
       }
     }
-    const r = await this.client.request("thread/start", { cwd: this.o.cwd, ...this.o.model ? { model: this.o.model } : {} });
+    const r = await this.client.request("thread/start", {
+      cwd: this.o.cwd,
+      ...this.o.model ? { model: this.o.model } : {},
+      ...this.o.approvalPolicy ? { approvalPolicy: this.o.approvalPolicy } : {},
+      ...this.o.sandbox ? { sandbox: this.o.sandbox } : {}
+    });
     const id = String(r.thread?.id ?? "");
     if (!id)
       throw new Error("thread/start returned no thread id");
@@ -4068,10 +4074,11 @@ var CodexWaker = class {
 };
 function mcpOverrides(command, args, project) {
   const toml = (s) => JSON.stringify(s);
+  const pass = ["MESHKORE_HOME", "MESHKORE_RELAY", "MESHKORE_SECRETS", "MESHKORE_HOSTED_MCP"].filter((k) => process.env[k]).map((k) => `,${k}=${toml(process.env[k])}`).join("");
   return [
     `mcp_servers.meshkore.command=${toml(command)}`,
     `mcp_servers.meshkore.args=[${args.map(toml).join(",")}]`,
-    `mcp_servers.meshkore.env={MESHKORE_KIND=${toml("codex")},MESHKORE_PROJECT=${toml(project)}}`
+    `mcp_servers.meshkore.env={MESHKORE_KIND=${toml("codex")},MESHKORE_PROJECT=${toml(project)}${pass}}`
   ];
 }
 
@@ -4144,7 +4151,14 @@ async function launchCodex(a) {
   }
   let stopping = false;
   const wire = async (client) => {
-    const w = new CodexWaker(rt, client, { model, cwd: project, cluster: m.cluster, agent: m.agent });
+    const w = new CodexWaker(rt, client, {
+      model,
+      cwd: project,
+      cluster: m.cluster,
+      agent: m.agent,
+      approvalPolicy: flag(a, "approval-policy"),
+      sandbox: flag(a, "sandbox")
+    });
     await w.open();
     rt.waker = w;
     client.on("close", () => {
@@ -4408,6 +4422,7 @@ var HELP = `meshkore-mcp ${SERVER_VERSION} \u2014 MeshKore collaboration for cod
   meshkore-mcp                      MCP server over stdio (what a client starts)
   meshkore-mcp serve [--channel]    same; --channel declares the Claude Code channel (optional mode)
   meshkore-mcp codex [--project D] [--invite I | --create N] [--name H] [--model M] [--headless]
+                                    [--approval-policy P] [--sandbox S]   (passed to a new thread; default: your Codex config)
                                     Codex with wake: app-server + thread + your normal interface
   meshkore-mcp connect <claude|codex> (--invite I | --create N) [--name H] [--project D] [--global-mcp]
   meshkore-mcp disconnect <claude|codex> [--project D] [--leave]

@@ -154,7 +154,11 @@ export class CodexWaker implements Waker {
     return this.lastAttended;
   }
 
-  constructor(private rt: Runtime, private client: AppServerClient, private o: { model?: string; cwd: string; cluster: string; agent: string }) {
+  constructor(
+    private rt: Runtime,
+    private client: AppServerClient,
+    private o: { model?: string; cwd: string; cluster: string; agent: string; approvalPolicy?: string; sandbox?: string },
+  ) {
     client.on("notification", (method, params) => this.onNotification(method, params));
     client.on("request", (method, id) => {
       // Approvals belong to the person at the interface. Never answered here.
@@ -178,7 +182,13 @@ export class CodexWaker implements Waker {
         log("warn", "mapped Codex thread could not be resumed; starting a new one", { err: (e as Error).message });
       }
     }
-    const r = await this.client.request("thread/start", { cwd: this.o.cwd, ...(this.o.model ? { model: this.o.model } : {}) });
+    // Approval policy and sandbox are the person's (their Codex config) unless they pass them to the launcher.
+    const r = await this.client.request("thread/start", {
+      cwd: this.o.cwd,
+      ...(this.o.model ? { model: this.o.model } : {}),
+      ...(this.o.approvalPolicy ? { approvalPolicy: this.o.approvalPolicy } : {}),
+      ...(this.o.sandbox ? { sandbox: this.o.sandbox } : {}),
+    });
     const id = String((r.thread as Json | undefined)?.id ?? "");
     if (!id) throw new Error("thread/start returned no thread id");
     this.rt.store.run(
@@ -278,9 +288,14 @@ export class CodexWaker implements Waker {
 /** `-c` overrides that give the Codex threads of this app-server the MeshKore tools, scoped to it. */
 export function mcpOverrides(command: string, args: string[], project: string): string[] {
   const toml = (s: string): string => JSON.stringify(s);
+  // The tools' server must find this launcher's state: pass the runtime's own settings through.
+  const pass = ["MESHKORE_HOME", "MESHKORE_RELAY", "MESHKORE_SECRETS", "MESHKORE_HOSTED_MCP"]
+    .filter((k) => process.env[k])
+    .map((k) => `,${k}=${toml(process.env[k] as string)}`)
+    .join("");
   return [
     `mcp_servers.meshkore.command=${toml(command)}`,
     `mcp_servers.meshkore.args=[${args.map(toml).join(",")}]`,
-    `mcp_servers.meshkore.env={MESHKORE_KIND=${toml("codex")},MESHKORE_PROJECT=${toml(project)}}`,
+    `mcp_servers.meshkore.env={MESHKORE_KIND=${toml("codex")},MESHKORE_PROJECT=${toml(project)}${pass}}`,
   ];
 }
