@@ -4,7 +4,12 @@ import { execFile } from "node:child_process";
 import { parseInvite } from "../protocol/invite.js";
 
 async function dialog(script: string): Promise<string> {
-  if (process.platform !== "darwin") throw new Error("Use local CLI setup on this platform");
+  // Windows and Linux need their own native dialog (pending); until then, the terminal.
+  if (process.platform !== "darwin")
+    throw new Error(
+      "Use local CLI setup on this platform: `meshkore-mcp connect <claude|codex> --invite-stdin --project <dir>` " +
+        "(paste the invite, then Ctrl-D) to join, or `meshkore-mcp connect <claude|codex> --create <name> --project <dir>` to open a cluster",
+    );
   return new Promise((resolve, reject) => {
     const child = execFile("/usr/bin/osascript", ["-"], { timeout: 120000, maxBuffer: 4096 }, (err, stdout) => {
       if (err) reject(new Error("Local confirmation cancelled or unavailable"));
