@@ -52,7 +52,11 @@ const OFFERED = ["inbox", "send", "status"];
 const MCP_READY_MS = 30_000;
 /** An MCP server name as it may go in a configuration key. */
 const SERVER_NAME = /^[A-Za-z0-9_-]{1,64}$/;
-const TURN_MAX_MS = 10 * 60_000;
+/** How long one task may run before it is stopped: an hour, or what the person set (minutes, 5 to 480). */
+const TURN_MAX_MS = (() => {
+    const n = Number(process.env.MESHKORE_TURN_MAX_MIN);
+    return (Number.isFinite(n) && n >= 5 && n <= 480 ? n : 60) * 60_000;
+})();
 /** The sandbox a thread reports, as one of the two this agent may run under, or null. */
 function sandboxKind(v) {
     const t = typeof v === "string" ? v : v && typeof v === "object" ? String(v.type ?? "") : "";
@@ -418,7 +422,12 @@ export async function managedCodex(a) {
         client.on("close", () => void stop());
         server.once("exit", () => void stop());
         let last = Date.now();
-        rt.on("inbox", () => (last = Date.now()));
+        // The message being worked on, so that whoever asked is told when the task is stopped.
+        let asked = null;
+        rt.on("inbox", (_cluster, id) => {
+            last = Date.now();
+            asked = id;
+        });
         setInterval(() => {
             if (stopping)
                 return;
@@ -427,7 +436,18 @@ export async function managedCodex(a) {
                 // One turn cannot hold the agent for ever.
                 if (waker.turnSince && Date.now() - waker.turnSince > TURN_MAX_MS) {
                     say("a turn ran too long: interrupted");
-                    void waker.interrupt();
+                    const reply = asked;
+                    asked = null;
+                    void waker.interrupt().then(() => {
+                        if (!reply)
+                            return;
+                        try {
+                            rt?.send({ reply_to: reply, type: "error", text: `Stopped: this task ran longer than ${Math.round(TURN_MAX_MS / 60_000)} minutes, the limit for one task of a brought agent. What it had changed so far stays in the project. Ask again in smaller parts.` });
+                        }
+                        catch (e) {
+                            say(`could not tell the requester: ${e.message}`);
+                        }
+                    });
                 }
             }
             // Dismissed, unlinked, superseded, or the grant changed: it stops by itself, whether or not anyone reached it.
