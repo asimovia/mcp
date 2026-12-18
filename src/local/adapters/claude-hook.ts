@@ -6,8 +6,7 @@
  *
  * Runtime side (this file): the session's runtime answers the waiter's long
  * poll. One waiter per session; a newer one supersedes the older. A waiter
- * that arrives means the previous turn is over. The `session` receipt is
- * sent only after the waiter reports that it handed the text to the host.
+ * that arrives means the previous turn is over. The waiter can report writing its output only.
  */
 
 import { ControlServer, reply } from "../runtime/control.js";
@@ -22,6 +21,7 @@ interface Pending {
 
 export class HookWaker implements Waker {
   name = "claude-code hook (asyncRewake)";
+  confirms = false; // stderr written by the waiter is not host confirmation
   private waiting: Pending | null = null;
   private acks = new Map<string, (ok: boolean) => void>();
   private n = 0;

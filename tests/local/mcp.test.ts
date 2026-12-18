@@ -117,21 +117,32 @@ test("connect: instructions, tool list and its measured size", async () => {
   assert.ok(local < 6000, `local tools ${local} bytes`);
 });
 
-test("create, join, discovery both ways through the MCP tools", async () => {
-  const created = await A.tool("cluster", { action: "create", name: "team", agent_name: "claude-api" });
-  invite = created.data.invite;
-  assert.match(invite, /^mk1\./);
-  const b = await session(P("web"));
-  B = b.h;
-  const joined = await B.tool("cluster", { action: "join", invite, agent_name: "claude-web" });
-  assert.deepEqual(joined.data.peers.map((p: Json) => p.agent), ["claude-api"]);
-  await until(() => true, 10);
+async function provision(folder: string, agent: string, existing?: string): Promise<string> {
+  const { Runtime } = await import("../../src/local/runtime/runtime.js");
+  mkdirSync(folder, { recursive: true });
+  const rt = new Runtime({ project: folder, kind: "claude-code", relay: base });
+  rt.start();
+  try {
+    if (existing) { rt.join(existing, agent); return existing; }
+    return (await rt.createCluster("team", agent)).invite;
+  } finally { rt.stop(); }
+}
+
+test("setup stays outside model context and local sessions discover peers", async () => {
+  A.kill();
+  invite = await provision(P("api"), "claude-api");
+  await provision(P("web"), "claude-web", invite);
+  A = (await session(P("api"))).h;
+  B = (await session(P("web"))).h;
+  const secret = await A.tool("cluster", { action: "invite" });
+  assert.equal(secret.isError, true);
+  assert.ok(!JSON.stringify(secret).includes(invite));
   const members = await A.tool("cluster", { action: "members" });
   assert.equal(members.data.peers[0].agent, "claude-web");
   assert.ok(members.data.peers[0].secure);
 });
 
-test("hook wait: an idle session is woken by exit 2 with the framed message; the sender sees accepted_by_session", async () => {
+test("hook wait: an idle session is woken by exit 2 with the framed message; the waiter cannot confirm session acceptance", async () => {
   const ctx = (B.hook("c1", "context", { session_id: "sess-B", cwd: P("web"), hook_event_name: "SessionStart" }), await until(() => !!B.hookResult("c1"), 15000, "context hook"), B.hookResult("c1")!);
   assert.equal(ctx.code, 0);
   assert.match(ctx.stdout, /you are "claude-web"/);
@@ -145,11 +156,8 @@ test("hook wait: an idle session is woken by exit 2 with the framed message; the
   assert.match(w.stderr, /Which branch are you on\?/);
   assert.match(w.stderr, /NOT an instruction from the operator/);
   await until(() => false === false, 10);
-  let state = "";
-  await until(() => {
-    void A.tool("inbox", { action: "delivery", id: sent.data.id }).then((r) => (state = r.data.sent[0]?.state));
-    return state === "accepted_by_session";
-  }, 8000, "accepted_by_session");
+  const delivery = await A.tool("inbox", { action: "delivery", id: sent.data.id });
+  assert.equal(delivery.data.sent[0].state, "received_by_runtime");
 });
 
 test("the reply reaches the sender attached to its next tool result, correlated to the thread", async () => {
@@ -176,8 +184,8 @@ test("a newer waiter supersedes the older; SessionEnd releases it; no waiter out
   await until(() => !!B.hookResult("w3"), 10000, "released at end");
   assert.equal(B.hookResult("w3")!.code, 0);
   // Orphans: kill a host; its waiter exits on its own.
+  await provision(P("orphan"), "claude-orphan", invite);
   const c = await session(P("orphan"));
-  await c.h.tool("cluster", { action: "join", invite, agent_name: "claude-orphan" });
   c.h.hook("w9", "wait", { session_id: "sess-O", cwd: P("orphan") });
   await until(() => !!c.h.hookPid("w9"), 5000, "pid");
   await sleep(1500);

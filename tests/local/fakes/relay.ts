@@ -75,7 +75,7 @@ export class FakeRelay {
       for (const s of c.socks) if (s.agent !== agent) others.set(s.agent, s);
       c.socks.add(me);
       ws.send(JSON.stringify({
-        kind: "ready", you: agent, you_did: did, ts: 0, online: [...others.keys()],
+        kind: "ready", public: false, owner: true, you: agent, you_did: did, ts: 0, online: [...others.keys()],
         ...(this.meta ? { features: ["meta"], roster: [...others.values()].map((s) => ({ agent: s.agent, did: s.did, ...(s.meta ? { meta: s.meta } : {}) })) } : {}),
       }));
       if (!wasOnline) this.fanout(c.socks, me, { kind: "presence", agent, did, status: "online", ...(this.meta && metaRaw ? { meta: metaRaw } : {}) });

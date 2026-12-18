@@ -10,13 +10,13 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { lstatSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { homedir } from "node:os";
 import { Runtime } from "../runtime/runtime.js";
-import { Store } from "../store/db.js";
-import { backend } from "../store/secrets.js";
-import { projectDir, stateDir, subDir, shortHash } from "../paths.js";
+import { Store, pidAlive } from "../store/db.js";
+import { backend, deleteSecret, secretAccount } from "../store/secrets.js";
+import { checkFile, projectDir, stateDir, subDir, shortHash } from "../paths.js";
 import { isTrustLevel, TRUST_LEVELS } from "../runtime/policy.js";
 import { relayBase } from "../net/relay-api.js";
 import { flag, type Args } from "./args.js";
@@ -26,6 +26,7 @@ const out = (s: string): void => void process.stdout.write(s + "\n");
 interface Backup {
   file: string;
   existed: boolean;
+  installed?: string;
 }
 
 function backupsDir(client: string, project: string): string {
@@ -38,10 +39,25 @@ function backup(client: string, project: string, file: string): void {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const index = join(dir, "index.json");
   const list: Backup[] = existsSync(index) ? (JSON.parse(readFileSync(index, "utf8")) as Backup[]) : [];
-  if (list.some((b) => b.file === file)) return;
+  if (list.some((b) => b.file === file)) throw new Error("Pending backup. Review local changes before reinstalling");
   const existed = existsSync(file);
   if (existed) copyFileSync(file, join(dir, `${list.length}.bak`));
   list.push({ file, existed });
+  writeFileSync(index, JSON.stringify(list, null, 2), { mode: 0o600 });
+}
+
+function validateConfig(file: string): void {
+  if (lstatSync(dirname(file), { throwIfNoEntry: false })?.isSymbolicLink()) throw new Error("Refusing linked configuration directory");
+  checkFile(file);
+}
+
+function remember(client: string, project: string, file: string): void {
+  validateConfig(file);
+  const index = join(backupsDir(client, project), "index.json");
+  const list = JSON.parse(readFileSync(index, "utf8")) as Backup[];
+  const item = list.find((b) => b.file === file);
+  if (!item) throw new Error("Missing configuration backup");
+  item.installed = shortHash(readFileSync(file, "utf8"), 64);
   writeFileSync(index, JSON.stringify(list, null, 2), { mode: 0o600 });
 }
 
@@ -50,6 +66,14 @@ function restore(client: string, project: string): string[] {
   const index = join(dir, "index.json");
   if (!existsSync(index)) return [];
   const list = JSON.parse(readFileSync(index, "utf8")) as Backup[];
+  const allowed = client === "codex" ? [join(codexHome(), "config.toml")] :
+    [join(project, ".mcp.json"), join(project, ".claude", "settings.local.json")];
+  for (const b of list) {
+    if (!allowed.includes(b.file)) throw new Error("Unknown backup target");
+    validateConfig(b.file);
+    if (!b.installed || !existsSync(b.file) || b.installed !== shortHash(readFileSync(b.file, "utf8"), 64))
+      throw new Error("Configuration changed after setup. Backup retained. Review it before restoring.");
+  }
   list.forEach((b, i) => {
     if (b.existed) copyFileSync(join(dir, `${i}.bak`), b.file);
     else rmSync(b.file, { force: true });
@@ -59,13 +83,15 @@ function restore(client: string, project: string): string[] {
 }
 
 function readJson(file: string): Record<string, unknown> {
+  validateConfig(file);
   if (!existsSync(file)) return {};
   return JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
 }
 
 function writeJson(file: string, v: unknown): void {
   mkdirSync(dirname(file), { recursive: true });
-  writeFileSync(file, JSON.stringify(v, null, 2) + "\n");
+  validateConfig(file);
+  writeFileSync(file, JSON.stringify(v, null, 2) + "\n", {mode: 0o600});
 }
 
 /** How a client should start this package: the running bundle, through the same Node. */
@@ -79,11 +105,16 @@ async function enrol(kind: string, project: string, a: Args): Promise<{ cluster:
   try {
     const existing = [...rt.members.values()][0];
     if (existing) return { cluster: existing.cluster, agent: existing.agent };
-    const invite = flag(a, "invite");
+    const invite = a.flags["invite-stdin"] === true ? readFileSync(0, "utf8").trim() : undefined;
     const create = flag(a, "create");
-    if (invite) return rt.join(invite, flag(a, "name"));
+    if (invite) {
+      const result = rt.join(invite, flag(a, "name"));
+      if (await rt.connectionState(result.cluster) !== "ready") throw new Error("Waiting for the relay. Retry connection later.");
+      return result;
+    }
+    if (create && !process.stdout.isTTY) throw new Error("Use a private terminal for creation");
     if (create) return await rt.createCluster(create, flag(a, "name"));
-    throw new Error("pass --invite <mk1…> to join a cluster, or --create <name> to open one");
+    throw new Error("pass --invite-stdin to join a cluster, or --create <name> to open one");
   } finally {
     await rt.settle(3000);
     rt.stop();
@@ -94,17 +125,20 @@ async function enrol(kind: string, project: string, a: Args): Promise<{ cluster:
 function wireClaude(project: string): string[] {
   const changed: string[] = [];
   const { command, args } = selfCommand();
+  if ([command, ...args].some((s) => !/^[\p{L}\p{N} ._@/+:~-]+$/u.test(s))) throw new Error("Unsafe hook executable path");
   const mcpFile = join(project, ".mcp.json");
+  validateConfig(join(project, ".claude", "settings.local.json"));
   const mcp = readJson(mcpFile);
+  const setFile = join(project, ".claude", "settings.local.json");
+  const settings = readJson(setFile);
   const servers = (mcp.mcpServers as Record<string, unknown> | undefined) ?? {};
   if (!servers.meshkore) {
     backup("claude", project, mcpFile);
     servers.meshkore = { command, args, env: { MESHKORE_KIND: "claude-code" } };
     writeJson(mcpFile, { ...mcp, mcpServers: servers });
+    remember("claude", project, mcpFile);
     changed.push(mcpFile);
   }
-  const setFile = join(project, ".claude", "settings.local.json");
-  const settings = readJson(setFile);
   const hooks = (settings.hooks as Record<string, unknown[]> | undefined) ?? {};
   if (!JSON.stringify(hooks).includes("meshkore")) {
     backup("claude", project, setFile);
@@ -118,6 +152,7 @@ function wireClaude(project: string): string[] {
     add("UserPromptSubmit", { type: "command", command: cmd("prompt"), timeout: 10 });
     add("SessionEnd", { type: "command", command: cmd("end"), timeout: 5 });
     writeJson(setFile, { ...settings, hooks });
+    remember("claude", project, setFile);
     changed.push(setFile);
   }
   return changed;
@@ -131,7 +166,7 @@ export async function connect(a: Args): Promise<number> {
   const client = a._[1];
   const project = projectDir(flag(a, "project"));
   if (client !== "claude" && client !== "codex") {
-    out("usage: meshkore-mcp connect <claude|codex> (--invite <mk1…> | --create <name>) [--name <handle>] [--project <dir>]");
+    out("usage: meshkore-mcp connect <claude|codex> (--invite-stdin | --create <name>) [--name <handle>] [--project <dir>]");
     return 1;
   }
   const kind = client === "claude" ? "claude-code" : "codex";
@@ -146,15 +181,18 @@ export async function connect(a: Args): Promise<number> {
   } else {
     if (a.flags["global-mcp"] === true) {
       const cfg = join(codexHome(), "config.toml");
+      validateConfig(cfg);
       if (existsSync(cfg) && /\[mcp_servers\.meshkore\]/.test(readFileSync(cfg, "utf8"))) out("Codex already has a meshkore MCP server; left as it is");
       else {
         backup("codex", project, cfg);
         const { command, args } = selfCommand();
         const res = spawnSync("codex", ["mcp", "add", "meshkore", "--env", "MESHKORE_KIND=codex", "--", command, ...args], { encoding: "utf8" });
-        out(res.status === 0 ? `added the MCP server to ${cfg} (backed up)` : `codex mcp add failed: ${res.stderr.slice(0, 300)}`);
+        if (res.status !== 0) throw new Error("Codex configuration failed. Backup retained");
+        remember("codex", project, cfg);
+        out(`added the MCP server to ${cfg} (backed up)`);
       }
     }
-    out(`start: meshkore-mcp codex --project ${project}   (Codex with wake; a Codex started on its own gets messages on its next turn only)`);
+    out(`start: meshkore-mcp codex --project ${project}   (Codex with wake; standalone Codex requires separate MCP configuration)`);
   }
   return 0;
 }
@@ -166,14 +204,25 @@ export async function disconnect(a: Args): Promise<number> {
     out("usage: meshkore-mcp disconnect <claude|codex> [--project <dir>] [--leave]");
     return 1;
   }
-  const restored = restore(client, project);
-  out(restored.length ? `restored: ${restored.join(", ")}` : "nothing to restore");
-  if (a.flags.leave === true) {
-    const rt = new Runtime({ project, kind: client === "claude" ? "claude-code" : "codex" });
-    rt.start();
-    for (const c of [...rt.members.keys()]) out(`left ${JSON.stringify(rt.leave(c))}`);
-    rt.stop();
-  }
+  const store = new Store();
+  try {
+    const rows = store.memberships(project, client === "claude" ? "claude-code" : "codex");
+    if (a.flags.leave === true) {
+      for (const row of rows) {
+        const claim = store.get<{pid:number}>("SELECT pid FROM claims WHERE cluster=? AND agent=?", row.cluster, row.agent);
+        if (claim && pidAlive(claim.pid)) throw new Error("Close active sessions before removing memberships");
+      }
+    }
+    const restored = restore(client, project);
+    out(restored.length ? `restored: ${restored.join(", ")}` : "nothing to restore");
+    if (a.flags.leave === true) {
+      for (const row of rows) {
+        deleteSecret(secretAccount(row.cluster, row.agent));
+        store.deleteMembership(row.cluster, row.agent);
+        out(`left ${row.cluster} as ${row.agent}`);
+      }
+    }
+  } finally { store.close(); }
   return 0;
 }
 

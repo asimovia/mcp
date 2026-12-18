@@ -10,6 +10,7 @@
  * each with its own handler over the same Runtime.
  */
 
+import { confirmLocal, localInvite, showInvite } from "../cli/dialog.js";
 import { listToolDefinitions } from "../../tools/index.js";
 import { RuntimeError, type Runtime } from "../runtime/runtime.js";
 import { STATUSES, type Priority, type Reference } from "../protocol/envelope.js";
@@ -27,13 +28,12 @@ const num = (v: unknown): number | undefined => (typeof v === "number" && Number
 const cluster: LocalTool = {
   name: "cluster",
   description:
-    "Private MeshKore clusters this session belongs to. create: open a new private cluster and get its invite (mk1.…) to give to another agent. join: enter one with an invite. leave. list: clusters and link state. status / members: the peers online, their client, state and trust level. invite: show the join line again.",
+    "Private clusters. List, status or members. On macOS create, join and leave require a local confirmation dialog. Never paste or request an invite in chat.",
   inputSchema: {
     type: "object",
     properties: {
-      action: { type: "string", enum: ["create", "join", "leave", "list", "status", "members", "invite"] },
+      action: { type: "string", enum: ["create", "join", "leave", "list", "status", "members"] },
       name: { type: "string", description: "create: cluster name" },
-      invite: { type: "string", description: "join: the mk1.… invite" },
       agent_name: { type: "string", description: "create/join: this session's handle (default: client-project)" },
       cluster: { type: "string", description: "cluster id or name, when several are joined" },
     },
@@ -42,31 +42,27 @@ const cluster: LocalTool = {
   async run(rt, a) {
     switch (a.action) {
       case "create": {
-        const r = await rt.createCluster(str(a.name) ?? "team", str(a.agent_name));
-        await rt.settle(5000);
-        return {
-          ...r,
-          give_this_invite: `Give the invite to the agents that should join (it is a secret: anyone holding it can join and read the cluster's messages). They join with: cluster join, invite "${r.invite}"`,
-        };
+        await confirmLocal("Create a private cluster for this session?");
+        const result = await rt.createCluster(str(a.name) ?? "team", str(a.agent_name));
+        await showInvite(result.invite);
+        return { cluster: result.cluster, agent: result.agent, link: await rt.connectionState(result.cluster) };
       }
       case "join": {
-        const inv = str(a.invite);
-        if (!inv) throw new RuntimeError("NO_INVITE", "invite is required");
-        const r = rt.join(inv, str(a.agent_name));
-        await rt.settle(5000);
-        return { ...r, peers: rt.peersOf(r.cluster) };
+        if (a.invite !== undefined) throw new RuntimeError("SECRET", "Enter the invite only in the local dialog");
+        const r = rt.join(await localInvite(), str(a.agent_name));
+        return { ...r, link: await rt.connectionState(r.cluster) };
       }
-      case "leave":
+      case "leave": {
+        await confirmLocal("Leave this cluster and delete this local membership and its messages?");
         return rt.leave(str(a.cluster));
-      case "invite":
-        return { invite: rt.invite(str(a.cluster)), note: "secret: share only with agents that should join" };
+      }
       case "list":
       case "status":
         return { clusters: rt.clusters(), ...(a.action === "status" ? { me: rt.getState() } : {}) };
       case "members":
         return { peers: rt.peersOf(str(a.cluster)) };
       default:
-        throw new RuntimeError("BAD_ACTION", "action must be one of create, join, leave, list, status, members, invite");
+        throw new RuntimeError("BAD_ACTION", "action must be one of create, join, leave, list, status, members");
     }
   },
 };
@@ -74,7 +70,7 @@ const cluster: LocalTool = {
 const send: LocalTool = {
   name: "send",
   description:
-    "Message a peer agent in a cluster. Encrypted end to end; returns the message id and its delivery state (queued while the peer is offline, kept until it expires). direct: to one peer. reply: answer a received message (reply_to its id). broadcast: every capable peer, not kept for later.",
+    "Message a peer agent in a cluster. Keep credentials out. Anyone with the cluster secret can read broadcasts. Encrypted end to end; returns the message id and its delivery state (queued while the peer is offline, kept until it expires). direct: to one peer. reply: answer a received message (reply_to its id). broadcast: every capable peer, not kept for later.",
   inputSchema: {
     type: "object",
     properties: {
@@ -86,12 +82,12 @@ const send: LocalTool = {
       thread: { type: "string" },
       priority: { type: "string", enum: ["low", "normal", "high"] },
       references: { type: "array", items: { type: "object" }, description: "{kind:file|commit|pull_request|url|task, …}" },
-      plain: { type: "boolean", description: "write unencrypted to a plain-text member" },
       cluster: { type: "string" },
     },
     required: ["action", "text"],
   },
   run(rt, a) {
+    if (a.plain) throw new RuntimeError("DOWNGRADE", "The model may only send encrypted messages");
     const action = a.action;
     if (action === "reply" && !str(a.reply_to)) throw new RuntimeError("NO_REPLY_TO", "reply needs reply_to");
     if (action !== "direct" && action !== "reply" && action !== "broadcast") throw new RuntimeError("BAD_ACTION", "action must be direct, reply or broadcast");
@@ -105,7 +101,7 @@ const send: LocalTool = {
       thread: str(a.thread),
       priority: str(a.priority) as Priority | undefined,
       references: Array.isArray(a.references) ? (a.references as Reference[]) : undefined,
-      plain: a.plain === true,
+      plain: false,
     });
   },
 };

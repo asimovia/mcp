@@ -9,7 +9,7 @@
  */
 
 import { createInterface } from "node:readline";
-import { log, setQuiet } from "../log.js";
+import { log, setQuiet, redact } from "../log.js";
 import { MCPError } from "../../errors.js";
 import { SERVER_VERSION } from "../../config.js";
 import { Runtime, RuntimeError, controlSocketFor, ancestors, type WakeBatch, type Waker } from "../runtime/runtime.js";
@@ -36,6 +36,8 @@ export async function runLocalTool(rt: Runtime, name: string, args: Json): Promi
   let isError = false;
   const tool = LOCAL_TOOLS.find((t) => t.name === name);
   try {
+    const input = JSON.stringify(args);
+    if (redact(input) !== input) throw new RuntimeError("SECRET", "Do not pass credentials to tools");
     if (tool) content = [{ type: "text", text: textOf(await tool.run(rt, args)) }];
     else if (HOSTED_NAMES.has(name)) {
       const r = await callHosted(name, args);
@@ -45,7 +47,7 @@ export async function runLocalTool(rt: Runtime, name: string, args: Json): Promi
   } catch (e) {
     isError = true;
     const err = e instanceof RuntimeError || e instanceof MCPError ? { code: (e as { code: string }).code, message: e.message } : { code: "INTERNAL", message: (e as Error).message };
-    content = [{ type: "text", text: JSON.stringify({ error: err }) }];
+    content = [{ type: "text", text: JSON.stringify({ error: { ...err, message: redact(err.message) } }) }];
   }
   const updates = updatesBlock(rt);
   if (updates) content.push({ type: "text", text: updates });
@@ -86,7 +88,9 @@ export function attachControl(r: Runtime, ctl: ControlServer): void {
 
 /** A live launcher that already speaks for this project and client. */
 export function findLauncher(store: Store, project: string, kind: string): RuntimeRow | undefined {
-  return store.liveRuntimes().find((r) => r.role === "launcher" && r.project === project && r.kind === kind && r.pid !== process.pid);
+  const instance = process.env.MESHKORE_LAUNCHER;
+  if (!instance) return undefined;
+  return store.liveRuntimes().find((r) => r.instance === instance && r.role === "launcher" && r.project === project && r.kind === kind && r.pid !== process.pid);
 }
 
 export interface ServeOptions {
@@ -104,6 +108,7 @@ export async function serveStdio(o: ServeOptions = {}): Promise<void> {
   const store = new Store();
 
   const launcher = findLauncher(store, project, kind);
+  if (process.env.MESHKORE_LAUNCHER && !launcher) throw new Error("The associated launcher is unavailable");
   let rt: Runtime | null = null;
   let ctl: ControlServer | null = null;
   let hook: HookWaker | null = null;
@@ -213,7 +218,7 @@ export async function serveStdio(o: ServeOptions = {}): Promise<void> {
 
 /** Which runtime speaks for the session whose hook is running: nearest common ancestor wins. */
 export function runtimeForHook(store: Store, sessionId: string, cwd?: string): RuntimeRow | undefined {
-  const live = store.liveRuntimes().filter((r) => r.kind === "claude-code" && r.socket);
+  const live = store.liveRuntimes().filter((r) => r.kind === "claude-code" && r.socket && (!cwd || r.project === projectDir(cwd)));
   const bound = live.find((r) => r.session_id === sessionId);
   if (bound) return bound;
   const mine = ancestors(process.pid, 10);
@@ -221,8 +226,7 @@ export function runtimeForHook(store: Store, sessionId: string, cwd?: string): R
     const hits = live.filter((r) => (JSON.parse(r.ancestors) as number[]).includes(pid));
     if (hits.length === 1) return hits[0];
     if (hits.length > 1) {
-      const p = cwd ? projectDir(cwd) : undefined;
-      return hits.find((r) => r.project === p) ?? hits[0];
+      return undefined;
     }
   }
   return undefined;

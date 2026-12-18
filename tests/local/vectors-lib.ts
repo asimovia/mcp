@@ -23,8 +23,8 @@ export function buildVectors(): Record<string, unknown> {
   const secret = Buffer.from(I.cluster_secret, "base64url");
   const A = identityFromSecret({ ed: I.a.ed_seed, x: I.a.x_private });
   const B = identityFromSecret({ ed: I.b.ed_seed, x: I.b.x_private });
-  const metaA = encodeMeta(secret, I.a.agent, A.did, A.pk, I.a.kind);
-  const kAB = dmKey(I.a.x_private, B.pk, secret);
+  const metaA = encodeMeta(secret, I.cluster_id, I.a.agent, A.did, A.pk, I.a.kind, I.a.ed_seed);
+  const kAB = dmKey(I.a.x_private, B.pk, secret, I.cluster_id);
   const kG = grpKey(secret, I.cluster_id);
 
   const dmEnvelope = {
@@ -75,8 +75,8 @@ export function buildVectors(): Record<string, unknown> {
     },
     meta: {
       a: {
-        mac_input: `meta.v1|${I.a.agent}|${A.did}|${A.pk}`,
-        mac: metaMac(secret, I.a.agent, A.did, A.pk),
+        mac_input: JSON.stringify(["collab.v1", I.cluster_id, I.a.agent, A.did, A.pk, I.a.kind]),
+        mac: metaMac(secret, I.cluster_id, I.a.agent, A.did, A.pk, I.a.kind),
         json: Buffer.from(metaA, "base64url").toString("utf8"),
         param: metaA,
       },
@@ -84,7 +84,7 @@ export function buildVectors(): Record<string, unknown> {
     keys: {
       x25519_shared_ab: b64u(sharedSecret(I.a.x_private, B.pk)),
       dm_key_ab: b64u(kAB),
-      dm_key_ba: b64u(dmKey(I.b.x_private, A.pk, secret)),
+      dm_key_ba: b64u(dmKey(I.b.x_private, A.pk, secret, I.cluster_id)),
       grp_key: b64u(kG),
     },
     dm: {

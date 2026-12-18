@@ -255,7 +255,8 @@ export class CodexWaker implements Waker {
       try {
         if (this.activeTurn) {
           const turn = this.activeTurn;
-          await this.client.request("turn/steer", { threadId, input, expectedTurnId: turn });
+          const steered = await this.client.request("turn/steer", { threadId, input, expectedTurnId: turn });
+          if (steered.turnId !== turn) return false;
           this.steeredInto = turn;
           this.lastAttended = !this.ours.has(turn);
           return true;
@@ -266,7 +267,7 @@ export class CodexWaker implements Waker {
           this.ours.add(id);
           this.activeTurn = id;
         }
-        return true;
+        return !!id;
       } catch (e) {
         if (!(e instanceof RpcError) || e.code !== -32600) {
           log("warn", "Codex did not take the message", { err: (e as Error).message });
@@ -296,8 +297,7 @@ export class CodexWaker implements Waker {
       if (this.steeredInto === turnId) this.steeredInto = null;
       const status = turn.status;
       if (status === "failed") {
-        const err = (turn.error as Json | undefined)?.message;
-        this.rt.setState({ status: "degraded", task: `last turn failed: ${String(err ?? "unknown error").slice(0, 150)}` });
+        this.rt.setState({ status: "degraded", task: "last turn failed" });
       } else this.rt.setState({ status: "ready", task: this.rt.getState().status === "degraded" ? "" : (this.rt.getState().task ?? "") });
       // Ours or the person's (a steered message rides in it): either way the activation is over.
       this.rt.activationEnded();
@@ -307,21 +307,16 @@ export class CodexWaker implements Waker {
 }
 
 /** `-c` overrides that give the Codex threads of this app-server the MeshKore tools, scoped to it. */
-export function mcpOverrides(command: string, args: string[], project: string, toolApproval: string | null = "approve"): string[] {
+export function mcpOverrides(command: string, args: string[], project: string, launcher?: string): string[] {
   const toml = (s: string): string => JSON.stringify(s);
   // The tools' server must find this launcher's state: pass the runtime's own settings through.
   const pass = ["MESHKORE_HOME", "MESHKORE_RELAY", "MESHKORE_SECRETS", "MESHKORE_HOSTED_MCP"]
     .filter((k) => process.env[k])
     .map((k) => `,${k}=${toml(process.env[k] as string)}`)
-    .join("");
+    .join("") + (launcher ? `,MESHKORE_LAUNCHER=${toml(launcher)}` : "");
   return [
     `mcp_servers.meshkore.command=${toml(command)}`,
     `mcp_servers.meshkore.args=[${args.map(toml).join(",")}]`,
     `mcp_servers.meshkore.env={MESHKORE_KIND=${toml("codex")},MESHKORE_PROJECT=${toml(project)}${pass}}`,
-    // Measured: Codex asks before every MCP tool call, so without this a peer's
-    // question can never be answered unattended. It covers the MeshKore tools of
-    // this app-server only — never shell commands, file edits or other servers,
-    // whose approvals stay with the person. `--tool-approval prompt` turns it off.
-    ...(toolApproval ? [`mcp_servers.meshkore.default_tools_approval_mode=${toml(toolApproval)}`] : []),
   ];
 }

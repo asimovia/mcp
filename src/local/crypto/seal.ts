@@ -26,14 +26,18 @@ export interface Meta {
   kind: string;
   pk: string;
   mac: string;
+  sig: string;
 }
 
-export function metaMac(secret: Uint8Array, agent: string, did: string, pk: string): string {
-  return b64u(createHmac("sha256", secret).update(`meta.v1|${agent}|${did}|${pk}`).digest());
+export function metaMac(secret: Uint8Array, cluster: string, agent: string, did: string, pk: string, kind: string): string {
+  const input = JSON.stringify([PROTO, cluster, agent, did, pk, kind]);
+  return b64u(createHmac("sha256", secret).update(input).digest());
 }
 
-export function encodeMeta(secret: Uint8Array, agent: string, did: string, pk: string, kind: string): string {
-  const meta: Meta = { v: 1, proto: [PROTO], kind, pk, mac: metaMac(secret, agent, did, pk) };
+export function encodeMeta(secret: Uint8Array, cluster: string, agent: string, did: string, pk: string, kind: string, ed: string): string {
+  const mac = metaMac(secret, cluster, agent, did, pk, kind);
+  const sig = signEd25519(ed, utf8("collab.v1 meta|" + mac));
+  const meta: Meta = { v: 1, proto: [PROTO], kind, pk, mac, sig };
   const out = b64u(utf8(JSON.stringify(meta)));
   if (unb64u(out).length > META_MAX_BYTES) throw new Error("meta exceeds 512 bytes");
   return out;
@@ -42,6 +46,7 @@ export function encodeMeta(secret: Uint8Array, agent: string, did: string, pk: s
 /** A peer's verified capability, or null — in which case it is a plain member. */
 export function verifyMeta(
   secret: Uint8Array,
+  cluster: string,
   agent: string,
   did: string | null | undefined,
   metaB64: unknown,
@@ -58,17 +63,19 @@ export function verifyMeta(
   if (!meta || meta.v !== 1 || !Array.isArray(meta.proto) || !meta.proto.includes(PROTO)) return null;
   if (typeof meta.pk !== "string" || typeof meta.mac !== "string") return null;
   if (unb64u(meta.pk).length !== 32) return null;
-  const want = unb64u(metaMac(secret, agent, did ?? "", meta.pk));
+  if (!did || typeof meta.sig !== "string" || typeof meta.kind !== "string" || !/^[a-z0-9_.-]{1,40}$/.test(meta.kind)) return null;
+  const want = unb64u(metaMac(secret, cluster, agent, did, meta.pk, meta.kind));
   const got = unb64u(meta.mac);
   if (got.length !== want.length || !timingSafeEqual(got, want)) return null;
-  return { kind: typeof meta.kind === "string" ? meta.kind.slice(0, 40) : "unknown", pk: meta.pk };
+  if (!verifyEd25519(did, utf8("collab.v1 meta|" + meta.mac), meta.sig)) return null;
+  return { kind: meta.kind, pk: meta.pk };
 }
 
 const hkdf = (ikm: Uint8Array, salt: Uint8Array, info: string): Buffer =>
   Buffer.from(hkdfSync("sha256", ikm, salt, utf8(info), 32));
 
-export function dmKey(myX: string, peerPk: string, secret: Uint8Array): Buffer {
-  return hkdf(sharedSecret(myX, peerPk), secret, "collab.v1 dm");
+export function dmKey(myX: string, peerPk: string, secret: Uint8Array, cluster: string): Buffer {
+  return hkdf(sharedSecret(myX, peerPk), secret, "collab.v1 dm|" + cluster);
 }
 
 export function grpKey(secret: Uint8Array, clusterId: string): Buffer {

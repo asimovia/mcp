@@ -18,6 +18,7 @@ export function parseInvite(text: string): Invite {
   const parts = text.trim().split(".");
   if (parts.length !== 4 || parts[0] !== "mk1") throw new InviteError("not an invite (expected mk1.<cluster>.<token>.<secret>)");
   const [, cluster, token, secret] = parts as [string, string, string, string];
+  if (text.length > 512 || !cluster.startsWith("c_") || !token.startsWith("ck_")) throw new InviteError("invalid cluster or token");
   if (!PART.test(cluster) || !PART.test(token) || !PART.test(secret)) throw new InviteError("invite has an invalid part");
   if (unb64u(secret).length !== 32) throw new InviteError("invite secret must be 32 bytes");
   return { cluster, token, secret };

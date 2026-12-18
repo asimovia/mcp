@@ -9,7 +9,7 @@
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { chmodSync } from "node:fs";
 import { join } from "node:path";
-import { stateDir } from "../paths.js";
+import { checkFile, stateDir } from "../paths.js";
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS memberships(
@@ -20,6 +20,8 @@ CREATE TABLE IF NOT EXISTS peers(
   cluster TEXT NOT NULL, agent TEXT NOT NULL, peer TEXT NOT NULL, did TEXT, pk TEXT, kind TEXT,
   verified INTEGER NOT NULL DEFAULT 0, online INTEGER NOT NULL DEFAULT 0, state TEXT, seen_at INTEGER,
   PRIMARY KEY(cluster, agent, peer));
+CREATE TABLE IF NOT EXISTS peer_keys(cluster TEXT NOT NULL, agent TEXT NOT NULL, peer TEXT NOT NULL,
+  did TEXT NOT NULL, pk TEXT NOT NULL, PRIMARY KEY(cluster,agent,peer));
 CREATE TABLE IF NOT EXISTS trust(cluster TEXT NOT NULL, peer TEXT NOT NULL, level TEXT NOT NULL, PRIMARY KEY(cluster, peer));
 CREATE TABLE IF NOT EXISTS outbox(
   id TEXT PRIMARY KEY, cluster TEXT NOT NULL, agent TEXT NOT NULL, peer TEXT NOT NULL, thread TEXT NOT NULL,
@@ -32,6 +34,7 @@ CREATE TABLE IF NOT EXISTS inbox(
   type TEXT NOT NULL, k TEXT NOT NULL, envelope TEXT NOT NULL, received_at INTEGER NOT NULL,
   wake INTEGER NOT NULL DEFAULT 0, delivered_at INTEGER, surfaced_at INTEGER, receipt TEXT, receipt_reason TEXT,
   PRIMARY KEY(cluster, agent, id));
+CREATE INDEX IF NOT EXISTS inbox_pending ON inbox(cluster, agent, wake, received_at);
 CREATE INDEX IF NOT EXISTS inbox_thread ON inbox(cluster, agent, thread);
 CREATE TABLE IF NOT EXISTS threads(
   cluster TEXT NOT NULL, agent TEXT NOT NULL, thread TEXT NOT NULL, peer TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open',
@@ -43,6 +46,7 @@ CREATE TABLE IF NOT EXISTS claims(cluster TEXT NOT NULL, agent TEXT NOT NULL, in
 CREATE TABLE IF NOT EXISTS sessions(
   kind TEXT NOT NULL, cluster TEXT NOT NULL, agent TEXT NOT NULL, project TEXT NOT NULL, session_id TEXT NOT NULL,
   active_turn TEXT, instance TEXT, updated_at INTEGER NOT NULL, PRIMARY KEY(kind, cluster, agent, project));
+CREATE TABLE IF NOT EXISTS session_budget(project TEXT, kind TEXT, instance TEXT, session TEXT, ts INTEGER);
 CREATE TABLE IF NOT EXISTS activations(cluster TEXT NOT NULL, agent TEXT NOT NULL, peer TEXT NOT NULL, ts INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS notices(
   id INTEGER PRIMARY KEY AUTOINCREMENT, cluster TEXT NOT NULL, agent TEXT NOT NULL, text TEXT NOT NULL, ts INTEGER NOT NULL, shown_at INTEGER);
@@ -138,6 +142,7 @@ export class Store {
 
   constructor(file?: string) {
     const path = file ?? join(stateDir(), "collab.db");
+    if (path !== ":memory:") for (const suffix of ["", "-wal", "-shm", "-journal"]) checkFile(path + suffix);
     this.db = new DatabaseSync(path);
     this.db.exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA synchronous=NORMAL;");
     this.db.exec(SCHEMA);
@@ -183,16 +188,32 @@ export class Store {
     );
   }
   deleteMembership(cluster: string, agent: string): void {
-    for (const t of ["memberships", "peers", "outbox", "inbox", "threads", "claims", "activations", "notices", "sessions"])
+    for (const t of ["memberships", "peers", "peer_keys", "outbox", "inbox", "threads", "claims", "activations", "notices", "sessions"])
       this.run(`DELETE FROM ${t} WHERE cluster=? AND agent=?`, cluster, agent);
+  }
+
+  // Pin on first authenticated contact. Never replace a key on a presence update.
+  pin(cluster: string, agent: string, peer: string, did: string, pk: string): boolean {
+    this.run("INSERT OR IGNORE INTO peer_keys VALUES(?,?,?,?,?)", cluster, agent, peer, did, pk);
+    return !!this.get("SELECT 1 FROM peer_keys WHERE cluster=? AND agent=? AND peer=? AND did=? AND pk=?", cluster, agent, peer, did, pk);
   }
 
   /** Take the (cluster, agent) identity for this process, unless a live process holds it. */
   claim(cluster: string, agent: string, instance: string): boolean {
-    const c = this.get<{ instance: string; pid: number }>("SELECT instance, pid FROM claims WHERE cluster=? AND agent=?", cluster, agent);
-    if (c && c.instance !== instance && pidAlive(c.pid)) return false;
-    this.run("INSERT OR REPLACE INTO claims(cluster,agent,instance,pid) VALUES(?,?,?,?)", cluster, agent, instance, process.pid);
-    return true;
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const c = this.get<{ instance: string; pid: number }>("SELECT instance, pid FROM claims WHERE cluster=? AND agent=?", cluster, agent);
+      if (c && c.instance !== instance && pidAlive(c.pid)) {
+        this.db.exec("ROLLBACK");
+        return false;
+      }
+      this.run("INSERT OR REPLACE INTO claims(cluster,agent,instance,pid) VALUES(?,?,?,?)", cluster, agent, instance, process.pid);
+      this.db.exec("COMMIT");
+      return true;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
   }
   release(instance: string): void {
     this.run("DELETE FROM claims WHERE instance=?", instance);
@@ -242,13 +263,13 @@ export class Store {
     if (!row) return false;
     const from = STATE_RANK[row.state] ?? 0;
     const to = STATE_RANK[state] ?? 0;
-    if (from >= 9 || to <= from) return false;
+    if (from >= 6 || to <= from) return false;
     this.run("UPDATE outbox SET state=?, reason=?, updated_at=? WHERE id=?", state, reason ?? row.reason, Date.now(), id);
     return true;
   }
   /** Not yet confirmed by the recipient's runtime: the rows retry and expiry look at. */
   unconfirmed(cluster: string, agent: string, peer?: string): OutboxRow[] {
-    const base = "SELECT * FROM outbox WHERE cluster=? AND agent=? AND state IN ('queued','sent','relay_acknowledged')";
+    const base = "SELECT * FROM outbox WHERE cluster=? AND agent=? AND (state IN ('queued','sent') OR (state='relay_acknowledged' AND k='dm'))";
     return peer
       ? this.all(base + " AND peer=? ORDER BY created_at", cluster, agent, peer)
       : this.all(base + " ORDER BY created_at", cluster, agent);
@@ -281,6 +302,10 @@ export class Store {
   }
 
   // ── activations and notices ──
+  sessionCount(project: string, kind: string, instance: string, session: string | null, since: number): number {
+    return this.get<{n:number}>(`SELECT COUNT(*) n FROM session_budget WHERE project=? AND kind=? AND ts>?
+      AND (instance=? OR session=? OR session='')`, project, kind, since, instance, session)?.n ?? 0;
+  }
   activation(cluster: string, agent: string, peer: string): void {
     this.run("INSERT INTO activations(cluster,agent,peer,ts) VALUES(?,?,?,?)", cluster, agent, peer, Date.now());
   }
@@ -303,7 +328,10 @@ export class Store {
   purge(retentionSecs: number): void {
     const cut = Date.now() - retentionSecs * 1000;
     this.run("DELETE FROM inbox WHERE received_at<?", cut);
-    this.run("DELETE FROM outbox WHERE updated_at<? AND state IN ('responded','failed','expired','accepted_by_session','processing','received_by_runtime')", cut);
+    this.run("DELETE FROM threads WHERE updated_at<? AND status='open'", cut);
+    this.run("DELETE FROM peers WHERE online=0 AND seen_at<?", cut);
+    this.run("DELETE FROM outbox WHERE updated_at<? AND (k='grp' OR state IN ('responded','failed','expired','accepted_by_session','processing','received_by_runtime'))", cut);
+    this.run("DELETE FROM session_budget WHERE ts<?", Date.now() - 2 * 3600_000);
     this.run("DELETE FROM activations WHERE ts<?", Date.now() - 2 * 3600_000);
     this.run("DELETE FROM notices WHERE shown_at IS NOT NULL AND shown_at<?", cut);
   }

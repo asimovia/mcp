@@ -70,8 +70,7 @@ test("envelope: defaults, validation and limits", () => {
   assert.equal(parseEnvelope(JSON.stringify({ ...e, type: "bogus" })), null);
   assert.equal(parseEnvelope("not json"), null);
   const back = parseEnvelope(JSON.stringify({ ...e, hop: -3, priority: "urgent" }));
-  assert.equal(back?.hop, 1);
-  assert.equal(back?.priority, "normal");
+  assert.equal(back, null);
 });
 
 test("redaction: tokens, secrets, invites and registered values never reach a log", () => {
@@ -106,9 +105,9 @@ test("store: delivery states only move forward and terminal states stay", () => 
   assert.ok(s.advance("m1", "received_by_runtime"));
   assert.ok(!s.advance("m1", "relay_acknowledged"), "an ack arriving after the receipt does not move it back");
   assert.ok(s.advance("m1", "responded"));
-  assert.ok(s.advance("m1", "failed", "x"));
+  assert.ok(!s.advance("m1", "failed", "x"));
   assert.ok(!s.advance("m1", "responded"));
-  assert.equal(s.outbox("m1")?.state, "failed");
+  assert.equal(s.outbox("m1")?.state, "responded");
   s.close();
 });
 
@@ -119,4 +118,28 @@ test("secrets: a 0600 file when there is no keychain, and nothing left after del
   assert.equal(statSync(f).mode & 0o777, 0o600);
   deleteSecret("c.a");
   assert.equal(getSecret("c.a"), null);
+});
+
+test("pinning rejects replacement of either key and isolates cluster membership", () => {
+  const store = new Store(":memory:");
+  assert.ok(store.pin("team", "me", "peer", "did", "key"));
+  assert.ok(store.pin("team", "me", "peer", "did", "key"));
+  assert.ok(!store.pin("team", "me", "peer", "other", "key"));
+  assert.ok(!store.pin("team", "me", "peer", "did", "changed"));
+  assert.ok(store.pin("another", "me", "peer", "other", "changed"));
+  store.close();
+});
+
+test("insecure remote relays and linked state files are refused", async () => {
+  const { relayBase } = await import("../../src/local/net/relay-api.js");
+  const { symlinkSync, writeFileSync, readFileSync } = await import("node:fs");
+  assert.throws(() => relayBase("http://example.invalid"), /TLS/);
+  assert.equal(relayBase("http://127.0.0.1:8765"), "http://127.0.0.1:8765");
+  const dir = process.env.MESHKORE_HOME!;
+  const target = join(dir, "keep");
+  writeFileSync(target, "untouched");
+  const path = join(dir, "link");
+  symlinkSync(target, path);
+  assert.throws(() => new Store(path), /unsafe/);
+  assert.equal(readFileSync(target, "utf8"), "untouched");
 });

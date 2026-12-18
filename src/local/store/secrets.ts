@@ -10,7 +10,7 @@ import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { platform } from "node:os";
 import { join } from "node:path";
-import { subDir } from "../paths.js";
+import { checkFile, subDir } from "../paths.js";
 import { registerSecret } from "../log.js";
 
 const SERVICE = "meshkore-collab";
@@ -52,7 +52,8 @@ const q = (s: string): string => '"' + s.replace(/(["\\])/g, "\\$1") + '"';
 
 function putFile(account: string, value: string): void {
   const f = fileFor(account);
-  writeFileSync(f, value, { mode: 0o600 });
+  checkFile(f);
+  writeFileSync(f, value, { mode: 0o600, flag: "wx" });
   chmodSync(f, 0o600);
 }
 
@@ -61,7 +62,7 @@ export function putSecret(account: string, s: MembershipSecret): Backend {
   const value = JSON.stringify(s);
   const b = backend();
   if (b === "keychain") {
-    const r = spawnSync("security", ["-i"], {
+    const r = spawnSync("/usr/bin/security", ["-i"], {
       input: `add-generic-password -U -s ${q(SERVICE)} -a ${q(account)} -w ${q(value)}\n`,
       encoding: "utf8",
     });
@@ -81,7 +82,7 @@ export function getSecret(account: string): MembershipSecret | null {
   let raw: string | null = null;
   const b = backend();
   if (b === "keychain") {
-    const r = spawnSync("security", ["find-generic-password", "-s", SERVICE, "-a", account, "-w"], { encoding: "utf8" });
+    const r = spawnSync("/usr/bin/security", ["find-generic-password", "-s", SERVICE, "-a", account, "-w"], { encoding: "utf8" });
     if (r.status === 0) raw = r.stdout.trim();
   } else if (b === "secret-service") {
     const r = spawnSync("secret-tool", ["lookup", "service", SERVICE, "account", account], { encoding: "utf8" });
@@ -89,6 +90,7 @@ export function getSecret(account: string): MembershipSecret | null {
   }
   if (raw === null) {
     const f = fileFor(account);
+    checkFile(f);
     if (existsSync(f)) raw = readFileSync(f, "utf8");
   }
   if (!raw) return null;
@@ -104,7 +106,7 @@ export function getSecret(account: string): MembershipSecret | null {
 
 export function deleteSecret(account: string): void {
   const b = backend();
-  if (b === "keychain") spawnSync("security", ["delete-generic-password", "-s", SERVICE, "-a", account], { stdio: "ignore" });
+  if (b === "keychain") spawnSync("/usr/bin/security", ["delete-generic-password", "-s", SERVICE, "-a", account], { stdio: "ignore" });
   else if (b === "secret-service") spawnSync("secret-tool", ["clear", "service", SERVICE, "account", account], { stdio: "ignore" });
   rmSync(fileFor(account), { force: true });
 }

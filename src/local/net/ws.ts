@@ -33,6 +33,7 @@ export class WS extends EventEmitter<WsEvents> {
   private buf: Buffer = Buffer.alloc(0);
   private frag: Buffer[] = [];
   private fragOp = 0;
+  private fragBytes = 0;
   closed = false;
 
   constructor(private sock: Duplex, private mask: boolean, head?: Buffer) {
@@ -100,6 +101,7 @@ export class WS extends EventEmitter<WsEvents> {
       for (let i = 0; i < n; i++) body[i] = (data[i] as number) ^ (key[i & 3] as number);
     }
     try {
+      if (this.sock.writableLength > MAX_FRAME) return false;
       this.sock.write(Buffer.concat([head, body]));
       return true;
     } catch {
@@ -158,6 +160,9 @@ export class WS extends EventEmitter<WsEvents> {
       this.sock.end();
       return this.finish(code, reason);
     }
+    if (op === 0 ? !this.frag.length : this.frag.length || (op !== 1 && op !== 2)) return this.fail("bad continuation");
+    this.fragBytes += data.length;
+    if (this.fragBytes > MAX_FRAME || this.frag.length >= 4096) return this.fail("message too large");
     if (op === 0) this.frag.push(data);
     else {
       this.frag = [data];
@@ -166,6 +171,7 @@ export class WS extends EventEmitter<WsEvents> {
     if (!fin) return;
     const whole = this.frag.length === 1 ? (this.frag[0] as Buffer) : Buffer.concat(this.frag);
     this.frag = [];
+    this.fragBytes = 0;
     if (this.fragOp === 1) this.emit("message", whole.toString("utf8"));
   }
 }

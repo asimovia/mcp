@@ -3,9 +3,9 @@
  * repository. `MESHKORE_HOME` overrides it (tests, throwaway installs).
  */
 
-import { chmodSync, lstatSync, mkdirSync, realpathSync } from "node:fs";
+import { lstatSync, mkdirSync, realpathSync } from "node:fs";
 import { homedir, platform } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { createHash } from "node:crypto";
 
 export function stateDir(): string {
@@ -15,19 +15,28 @@ export function stateDir(): string {
   else if (platform() === "darwin") dir = join(homedir(), "Library", "Application Support", "MeshKore", "collab");
   else if (platform() === "win32") dir = join(process.env.LOCALAPPDATA || join(homedir(), "AppData", "Local"), "MeshKore", "collab");
   else dir = join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "meshkore", "collab");
+  if (!isAbsolute(dir)) throw new Error("State directory must be absolute");
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  try {
-    chmodSync(dir, 0o700);
-  } catch {
-    /* not ours to change (Windows) */
-  }
-  // A real path: unix sockets and the Codex listener refuse symlinked parents.
+  checkDirectory(dir);
   return realpathSync(dir);
+}
+
+function checkDirectory(dir: string): void {
+  const stat = lstatSync(dir);
+  if (!stat.isDirectory() || (process.getuid && (stat.uid !== process.getuid() || (stat.mode & 0o077) !== 0)))
+    throw new Error("State directory must be private and owned by this user");
+}
+
+export function checkFile(file: string): void {
+  const stat = lstatSync(file, { throwIfNoEntry: false });
+  if (stat && (!stat.isFile() || stat.nlink !== 1 || (process.getuid && stat.uid !== process.getuid())))
+    throw new Error("Refusing unsafe file or link");
 }
 
 export function subDir(name: string): string {
   const d = join(stateDir(), name);
   mkdirSync(d, { recursive: true, mode: 0o700 });
+  checkDirectory(d);
   return d;
 }
 

@@ -13,7 +13,7 @@ import { EventEmitter } from "node:events";
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { basename } from "node:path";
-import { log, registerSecret } from "../log.js";
+import { log, registerSecret, redact } from "../log.js";
 import { projectDir, socketPath } from "../paths.js";
 import { generateIdentity, identityFromSecret, type Identity } from "../crypto/keys.js";
 import { dmKey, encodeMeta, grpKey, isSealed, open, seal, signEnvelope, verifyEnvelopeSig, verifyMeta } from "../crypto/seal.js";
@@ -87,9 +87,12 @@ class Member {
   /** One entry per frame written, in order: the relay answers each with one `ack` or `error`. */
   acks: (string | null)[] = [];
   stateSent = new Map<string, number>();
+  stateWindow: number[] = [];
   stateDue = new Map<string, NodeJS.Timeout>();
   /** Frames that failed to open or to validate. Never shown to a model. */
   dropped = 0;
+  isPrivate = false;
+  lastState = new Map<string, number>();
   secretBytes: Buffer;
   grp: Buffer;
   constructor(public row: MembershipRow, public secret: MembershipSecret, public id: Identity, public link: ClusterLink) {
@@ -229,13 +232,14 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
     const base = getSecret(secretAccount(primary.cluster, primary.agent));
     if (!base) return null;
     for (let n = 2; n < 100; n++) {
-      const agent = `${primary.agent}-${n}`;
+      const agent = `${primary.agent.slice(0, 62 - String(n).length)}-${n}`;
+      if (this.store.membership(primary.cluster, agent) || !this.store.claim(primary.cluster, agent, this.instance)) continue;
       if (this.store.membership(primary.cluster, agent)) continue;
       const id = generateIdentity();
       putSecret(secretAccount(primary.cluster, agent), { token: base.token, secret: base.secret, ed: id.secret.ed, x: id.secret.x });
       const row: MembershipRow = { ...primary, agent, did: id.did, pk: id.pk, created_at: Date.now() };
       this.store.putMembership(row);
-      if (this.store.claim(row.cluster, row.agent, this.instance)) return row;
+      return row;
     }
     return null;
   }
@@ -249,18 +253,19 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
     const id = identityFromSecret({ ed: secret.ed, x: secret.x });
     const secretBytes = unb64u(secret.secret);
     const link = new ClusterLink({
-      base: row.relay,
+      base: relayBase(row.relay),
       cluster: row.cluster,
       token: secret.token,
       agent: row.agent,
       did: id.did,
-      meta: encodeMeta(secretBytes, row.agent, id.did, id.pk, row.kind),
+      meta: encodeMeta(secretBytes, row.cluster, row.agent, id.did, id.pk, row.kind, secret.ed),
       timing: this.linkTiming,
     });
     const m = new Member(row, secret, id, link);
     this.members.set(row.cluster, m);
     this.store.run("UPDATE peers SET online=0 WHERE cluster=? AND agent=?", m.cluster, m.agent);
     link.on("frame", (f) => {
+      if (this.stopped || this.members.get(m.cluster) !== m) return;
       try {
         this.onFrame(m, f);
       } catch (e) {
@@ -268,6 +273,7 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
       }
     });
     link.on("state", (state, detail) => {
+      if (this.stopped || this.members.get(m.cluster) !== m) return;
       if (state !== "ready") {
         m.acks = [];
         for (const p of m.peers.values()) p.online = false;
@@ -331,6 +337,7 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
     const taken = this.store.membership(cluster, agent);
     if (taken && (taken.project !== this.project || taken.kind !== this.kind))
       throw new RuntimeError("NAME_TAKEN", `'${agent}' is already used on this machine by another project or client in this cluster; choose another name`);
+    if (!this.store.claim(cluster, agent, this.instance)) throw new RuntimeError("NAME_TAKEN", "Identity is in use");
     registerSecret(token, secret, admin);
     let row = taken;
     if (!row) {
@@ -341,7 +348,6 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
       row = { cluster, agent, base_agent: agent, project: this.project, kind: this.kind, relay: this.relay, name, did: id.did, pk: id.pk, created_at: Date.now() };
       this.store.putMembership(row);
     }
-    if (!this.store.claim(cluster, agent, this.instance)) throw new RuntimeError("NAME_TAKEN", `'${agent}' is in use by another live session`);
     const m = this.connect(row);
     if (!m) throw new RuntimeError("NO_SECRET", "the membership's secret could not be read back");
     return m;
@@ -349,6 +355,8 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
 
   /** Create a private cluster on the relay. The secret is generated here and never sent to it. */
   async createCluster(name: string, agentName?: string): Promise<{ cluster: string; agent: string; invite: string }> {
+    if (!/^[\p{L}\p{N} ._-]{1,80}$/u.test(name) || redact(name) !== name) throw new RuntimeError("BAD_NAME", "Invalid cluster name");
+    if (agentName && !NAME.test(agentName)) throw new RuntimeError("BAD_NAME", "Invalid handle");
     const created = await createCluster(this.relay, name || "team");
     const secret = newClusterSecret();
     const m = this.admit(created.cluster_id, created.token, secret, agentName, name || null, created.admin_token);
@@ -361,10 +369,14 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
     return { cluster: m.cluster, agent: m.agent };
   }
 
-  /** The invite of a joined cluster, to hand to another agent. */
-  invite(cluster?: string): string {
+  async connectionState(cluster: string): Promise<string> {
+    await this.settle(5000);
     const m = this.member(cluster);
-    return formatInvite({ cluster: m.cluster, token: m.secret.token, secret: m.secret.secret });
+    if (m.link.state === "refused") {
+      this.leave(cluster);
+      throw new RuntimeError("REFUSED", "Relay refused the invitation");
+    }
+    return m.link.state;
   }
 
   leave(cluster?: string): { cluster: string; agent: string } {
@@ -379,15 +391,17 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
 
   trust(m: Member, peer: string): TrustLevel {
     const l = this.store.trustOf(m.cluster, peer);
-    return isTrustLevel(l) ? l : DEFAULT_TRUST_PRIVATE;
+    return isTrustLevel(l) ? l : m.isPrivate ? DEFAULT_TRUST_PRIVATE : "receive";
   }
 
   peersOf(cluster?: string): Record<string, unknown>[] {
     const m = this.member(cluster);
     return [...m.peers.values()]
       .filter((p) => p.online)
+      .map((peer) => this.trust(m, peer.agent) === "observe" ? { ...peer, state: undefined } : peer)
       .map((p) => ({
         agent: p.agent,
+        did: p.did,
         kind: p.kind,
         secure: p.verified,
         status: !p.verified ? "plain-text member" : (p.state?.status ?? "connected"),
@@ -426,8 +440,9 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
   private onFrame(m: Member, f: Frame): void {
     switch (f.kind) {
       case "ready": {
+        m.isPrivate = f.public === false && f.owner === true;
         m.acks = [];
-        for (const p of m.peers.values()) p.online = false;
+        m.peers.clear();
         const roster = new Map<string, { did?: unknown; meta?: unknown }>();
         if (Array.isArray(f.roster)) for (const r of f.roster as { agent?: unknown; did?: unknown; meta?: unknown }[]) if (typeof r?.agent === "string") roster.set(r.agent, r);
         const online = Array.isArray(f.online) ? (f.online as unknown[]).filter((x): x is string => typeof x === "string") : [];
@@ -462,21 +477,35 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
     if (!online) {
       if (prev?.online) {
         prev.online = false;
+        m.peers.delete(name);
+        m.lastState.delete(name);
+        clearTimeout(m.stateDue.get(name));
+        m.stateDue.delete(name);
         this.rosterChanges.push(`${name} went offline`);
       }
       this.store.run("UPDATE peers SET online=0 WHERE cluster=? AND agent=? AND peer=?", m.cluster, m.agent, name);
       return;
     }
-    const v = verifyMeta(m.secretBytes, name, did, meta);
+    if (!NAME.test(name)) return;
+    let v = verifyMeta(m.secretBytes, m.cluster, name, did, meta);
+    let key: Buffer | undefined;
+    if (v && did) {
+      try { key = dmKey(m.secret.x, v.pk, m.secretBytes, m.cluster); }
+      catch { m.dropped++; return; }
+      if (!this.store.pin(m.cluster, m.agent, name, did, v.pk)) {
+        this.store.notice(m.cluster, m.agent, "Identity changed for " + name + ". Delivery blocked. Verify the new identity outside the cluster.");
+        v = null;
+        key = undefined;
+      }
+    }
     const peer: Peer = {
       agent: name,
       did,
       pk: v?.pk ?? null,
       kind: v?.kind ?? "plain",
-      verified: !!v,
+      verified: !!v, key,
       online: true,
-      // Keep the last state only across a reconnect of the same key.
-      state: prev && v && prev.pk === v.pk ? prev.state : undefined,
+      state: undefined,
     };
     m.peers.set(name, peer);
     if (!prev?.online && !initial) this.rosterChanges.push(`${name} (${peer.kind}) came online${peer.verified ? "" : " as a plain-text member"}`);
@@ -485,23 +514,23 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
       m.cluster, m.agent, name, did, peer.pk, peer.kind, peer.verified ? 1 : 0, peer.state ? JSON.stringify(peer.state) : null, Date.now(),
     );
     if (peer.verified) {
-      this.queueState(m, name);
+      if (this.trust(m, name) !== "observe") this.queueState(m, name);
       this.flushPeer(m, name);
     }
   }
 
   private keyFor(m: Member, p: Peer): Buffer {
-    if (!p.key) p.key = dmKey(m.secret.x, p.pk as string, m.secretBytes);
+    if (!p.key) p.key = dmKey(m.secret.x, p.pk as string, m.secretBytes, m.cluster);
     return p.key;
   }
 
   private onMessage(m: Member, f: Frame): void {
     const from = typeof f.from === "string" ? f.from : "";
-    if (!from || from === m.agent) return;
+    if (!NAME.test(from) || from === m.agent) return;
     const payload = f.payload;
     if (!isSealed(payload)) return this.onPlain(m, from, payload, f);
     const peer = m.peers.get(from);
-    if (!peer?.verified || !peer.did || payload.s !== peer.did) return void m.dropped++;
+    if (!peer?.verified || !peer.online || !peer.did || payload.s !== peer.did || (f.from_did && f.from_did !== peer.did)) return void m.dropped++;
     let text: string | null;
     if (payload.k === "dm") {
       // A dm is for exactly one handle, and the additional data binds it to that handle.
@@ -512,17 +541,24 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
     const env = parseEnvelope(text);
     if (!env || env.from !== from) return void m.dropped++;
     if (payload.k === "grp" && !verifyEnvelopeSig(peer.did, env as unknown as Record<string, unknown>)) return void m.dropped++;
+    if (env.ts > nowSecs() + 120 || env.expires_at <= env.ts || env.expires_at - env.ts > 86400) return void m.dropped++;
+    if ((env.type === "receipt" || env.type === "state") && env.expires_at <= nowSecs()) return void m.dropped++;
     if (env.type === "receipt") {
       if (payload.k === "dm") this.onReceipt(m, from, env);
       return;
     }
-    if (env.type === "state") return this.onState(m, peer, env);
+    if (env.type === "state") {
+      if (payload.k !== "dm" || this.trust(m, from) === "observe" || nowSecs() - env.ts > 120) return;
+      if ((m.lastState.get(from) ?? 0) > env.ts) return;
+      m.lastState.set(from, env.ts);
+      return this.onState(m, peer, env);
+    }
     this.onPeerMessage(m, peer, env, payload.k);
   }
 
   /** A plain-text member's message: shown as such, never encrypted, never wakes. */
   private onPlain(m: Member, from: string, payload: unknown, f: Frame): void {
-    if (trustRank(this.trust(m, from)) < trustRank("receive")) return;
+    if (this.trust(m, from) === "observe" || this.store.get("SELECT 1 FROM peer_keys WHERE cluster=? AND agent=? AND peer=?", m.cluster, m.agent, from)) return void m.dropped++;
     let text = "";
     if (typeof payload === "string") text = payload;
     else if (payload && typeof payload === "object") {
@@ -559,7 +595,7 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
     };
     this.store.run("UPDATE peers SET state=?, seen_at=? WHERE cluster=? AND agent=? AND peer=?", JSON.stringify(peer.state), Date.now(), m.cluster, m.agent, peer.agent);
     if (before !== peer.state.status || task !== peer.state.task)
-      this.rosterChanges.push(`${peer.agent} is ${peer.state.status}${peer.state.task ? `: ${peer.state.task}` : ""}`);
+      this.rosterChanges.push(`${peer.agent} is ${peer.state.status}`);
     this.emit("roster", m.cluster);
   }
 
@@ -594,7 +630,9 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
       if (this.store.advance(id, "relay_acknowledged")) this.emit("delivery", id, "relay_acknowledged");
     } else {
       // Nobody was there: back to the outbox, to go again when the peer returns.
-      this.store.run("UPDATE outbox SET state='queued', next_at=NULL, updated_at=? WHERE id=? AND state='sent' AND k='dm'", Date.now(), id);
+      // transmit already scheduled the backoff. Never turn a negative ACK into a hot loop.
+      const row = this.store.outbox(id);
+      if (row?.k === "grp" && row.state === "sent") this.store.advance(id, "failed", "no recipients");
     }
   }
 
@@ -612,7 +650,7 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
     const seen = this.store.inboxRow(m.cluster, m.agent, env.id);
     if (seen) {
       // A duplicate is answered with the same receipt and never delivered again.
-      if (dm && seen.receipt) this.sendReceipt(m, peer, env.id, env.thread, seen.receipt as ReceiptStage, seen.receipt_reason ?? undefined);
+      if (dm && seen.peer === peer.agent && seen.receipt) this.sendReceipt(m, peer, env.id, env.thread, seen.receipt as ReceiptStage, seen.receipt_reason ?? undefined);
       return;
     }
     const level = this.trust(m, peer.agent);
@@ -629,11 +667,14 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
       return refuse("trust_level");
     }
 
-    if (env.hop <= 1 && this.store.threadStatus(m.cluster, m.agent, env.thread) === "stopped") this.store.setThreadStatus(m.cluster, m.agent, env.thread, "open");
+    // A remote hop value can neither reopen a thread nor lower its counter.
+    const prior = this.store.get<{hop:number;peer:string}>("SELECT hop,peer FROM threads WHERE cluster=? AND agent=? AND thread=?", m.cluster, m.agent, env.thread);
+    if (prior && prior.peer !== peer.agent) return refuse("project");
+    if (prior) env.hop = Math.max(env.hop, prior.hop + (dm && wakes(env) ? 1 : 0));
     this.store.touchThread(m.cluster, m.agent, env.thread, peer.agent, env.hop, env.text);
-    if (dm && env.reply_to) {
+    if (dm && env.reply_to && env.type !== "progress") {
       const o = this.store.outbox(env.reply_to);
-      if (o && o.cluster === m.cluster && o.agent === m.agent && o.peer === peer.agent && this.store.advance(o.id, "responded")) this.emit("delivery", o.id, "responded");
+      if (o && o.cluster === m.cluster && o.agent === m.agent && o.peer === peer.agent && o.thread === env.thread && this.store.advance(o.id, "responded")) this.emit("delivery", o.id, "responded");
     }
     if (dm && env.type === "progress") {
       const o = this.store.get<OutboxRow>(
@@ -676,7 +717,7 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
   // ───────────────────────── frames out ─────────────────────────
 
   private write(m: Member, frame: unknown, outboxId: string | null): boolean {
-    if (!m.link.send(frame)) return false;
+    if (m.acks.length >= 128 || Buffer.byteLength(JSON.stringify(frame)) > 65536 || !m.link.send(frame)) return false;
     m.acks.push(outboxId);
     return true;
   }
@@ -696,20 +737,27 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
   private queueState(m: Member, peerName: string): void {
     const last = m.stateSent.get(peerName) ?? 0;
     const wait = last + this.limits.stateMinMs - Date.now();
-    if (wait <= 0) return this.sendState(m, peerName);
+    const now = Date.now();
+    m.stateWindow = m.stateWindow.filter((t) => t > now - 10000);
+    // Leave half the relay's per-handle window for requests and receipts.
+    const spacing = m.stateWindow.length < 20 ? 0 : m.stateWindow[0]! + 10000 - now;
+    if (wait <= 0 && spacing <= 0) return this.sendState(m, peerName);
     if (m.stateDue.has(peerName)) return; // the pending one will carry the latest state
     const t = setTimeout(() => {
       m.stateDue.delete(peerName);
-      this.sendState(m, peerName);
-    }, wait);
+      this.queueState(m, peerName);
+    }, Math.max(wait, spacing, 1));
     t.unref();
     m.stateDue.set(peerName, t);
   }
 
   private sendState(m: Member, peerName: string): void {
     const peer = m.peers.get(peerName);
-    if (!peer?.verified || !peer.online) return;
-    if (this.sendSealed(m, peer, stateEnvelope(m.agent, this.own), null)) m.stateSent.set(peerName, Date.now());
+    if (!peer?.verified || !peer.online || this.trust(m, peerName) === "observe") return;
+    if (this.sendSealed(m, peer, stateEnvelope(m.agent, this.own), null)) {
+      m.stateSent.set(peerName, Date.now());
+      m.stateWindow.push(Date.now());
+    }
   }
 
   getState(): PeerState {
@@ -719,6 +767,9 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
   /** Change this agent's own state; every capable peer hears of it, rate-limited. */
   setState(patch: Partial<PeerState>): PeerState {
     const next = { ...this.own, ...patch };
+    if (redact(JSON.stringify(next)) !== JSON.stringify(next)) throw new RuntimeError("SECRET", "Do not publish credentials");
+    if (next.role) next.role = next.role.slice(0, 80);
+    if (next.capabilities) next.capabilities = next.capabilities.slice(0, 12).map((s) => s.slice(0, 40));
     if (!(STATUSES as readonly string[]).includes(next.status)) throw new RuntimeError("BAD_STATUS", `status must be one of: ${STATUSES.join(", ")}`);
     if (next.task !== undefined) next.task = String(next.task).split("\n")[0]?.slice(0, 200);
     if (JSON.stringify(next) === JSON.stringify(this.own)) return this.getState();
@@ -729,7 +780,7 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
 
   private transmit(m: Member, row: OutboxRow): boolean {
     const peer = m.peers.get(row.peer);
-    if (!peer) return false;
+    if (!peer || trustRank(this.trust(m, peer.agent)) < trustRank("communicate")) return false;
     const env = JSON.parse(row.envelope) as Envelope;
     if (!this.sendSealed(m, peer, env, row.id)) return false;
     const attempts = row.attempts + 1;
@@ -762,8 +813,16 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
     return 1;
   }
 
+  private checkRate(m: Member, to: string): void {
+    const since = Date.now() - 60000;
+    const recent = this.store.get<{n:number}>("SELECT COUNT(*) n FROM outbox WHERE cluster=? AND agent=? AND (peer=? OR peer='*' OR ?='*') AND created_at>=?", m.cluster, m.agent, to, to, since)?.n ?? 0;
+    if (recent >= this.limits.sendsPerMinutePeer) throw new RuntimeError("RATE_LIMIT", "Message budget exhausted. Wait before sending again.");
+  }
+
   send(a: SendArgs): Record<string, unknown> {
     const m = this.member(a.cluster);
+    if (a.expires_in !== undefined && (!Number.isSafeInteger(a.expires_in) || a.expires_in < 1 || a.expires_in > 86400))
+      throw new RuntimeError("EXPIRY", "Expiry must be between 1 and 86400 seconds");
     if (typeof a.text !== "string" || !a.text.trim()) throw new RuntimeError("NO_TEXT", "text is required");
     const type = a.type ?? (a.reply_to ? "response" : "message");
     if (type === "receipt" || type === "state") throw new RuntimeError("BAD_TYPE", `'${type}' is sent by the runtime, not by an agent`);
@@ -774,17 +833,26 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
     if (a.reply_to) {
       reply = this.store.inboxRow(m.cluster, m.agent, a.reply_to);
       if (!reply) throw new RuntimeError("UNKNOWN_MESSAGE", `no received message with id ${a.reply_to}`);
-      to = to ?? reply.peer;
+      if ((to && to !== reply.peer) || (thread && thread !== reply.thread) || reply.receipt_reason || reply.k !== "dm" || !this.visible(m, reply))
+        throw new RuntimeError("BAD_REPLY", "Reply must match an accepted direct message");
+      to = reply.peer;
       thread = thread ?? reply.thread;
     }
 
+    if (a.priority && !["low", "normal", "high"].includes(a.priority)) throw new RuntimeError("BAD_PRIORITY", "Invalid priority");
+    if (redact(JSON.stringify(a)) !== JSON.stringify(a)) throw new RuntimeError("SECRET", "Do not send credentials to a peer");
     if (a.broadcast) {
+      this.checkRate(m, "*");
+      if (a.to || a.reply_to || a.plain) throw new RuntimeError("BAD_TARGET", "broadcast cannot specify a direct target");
       const capable = [...m.peers.values()].filter((p) => p.verified && p.online);
+      if (capable.some((p) => trustRank(this.trust(m, p.agent)) < trustRank("communicate")))
+        throw new RuntimeError("TRUST_LEVEL", "Broadcast blocked by peer policy");
       if (!capable.length) throw new RuntimeError("NO_PEERS", "no peer that can read an encrypted message is online; a broadcast is not kept for later");
       const env = newEnvelope({ from: m.agent, type, text: a.text, thread, priority: a.priority, references: a.references, project: a.project, hop: this.hopFor(m, undefined, thread) });
       env.sig = signEnvelope(m.secret.ed, env as unknown as Record<string, unknown>);
       // Addressed to the capable members only, so a plain-text member never gets a sealed frame.
       const frame = { to: capable.map((p) => p.agent), payload: seal(m.grp, "grp", m.id.did, "*", JSON.stringify(env)) };
+      if (Buffer.byteLength(JSON.stringify(frame)) > 65536) throw new RuntimeError("SIZE", "Broadcast exceeds the frame budget");
       if (!this.write(m, frame, env.id)) throw new RuntimeError("OFFLINE", "the cluster link is down; a broadcast is not kept for later");
       this.store.putOutbox({
         id: env.id, cluster: m.cluster, agent: m.agent, peer: "*", thread: env.thread, type, k: "grp", envelope: JSON.stringify(env),
@@ -793,25 +861,27 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
       return { id: env.id, thread: env.thread, state: "sent", recipients: capable.map((p) => p.agent) };
     }
 
-    if (!to) throw new RuntimeError("NO_RECIPIENT", "to is required for a direct message");
+    if (!to || !NAME.test(to)) throw new RuntimeError("NO_RECIPIENT", "to is required for a direct message");
     if (to === m.agent) throw new RuntimeError("SELF", "that is this session's own name");
     const peer = m.peers.get(to);
     const level = this.trust(m, to);
     if (trustRank(level) < trustRank("communicate")) throw new RuntimeError("TRUST_LEVEL", `the trust level of ${to} is '${level}': this session may not write to it`);
 
+    this.checkRate(m, to);
     if (a.plain || (peer?.online && !peer.verified)) {
       if (!a.plain) throw new RuntimeError("PLAIN_MEMBER", `${to} is a plain-text member: it cannot read encrypted messages. Pass plain: true to write to it unencrypted, through the relay in clear text.`);
+      if (peer?.verified || this.store.get("SELECT 1 FROM peer_keys WHERE cluster=? AND agent=? AND peer=?", m.cluster, m.agent, to))
+        throw new RuntimeError("DOWNGRADE", "Cannot send plain text to an encrypted identity");
       if (!peer?.online) throw new RuntimeError("OFFLINE", `${to} is not online; plain text is not kept for later`);
       if (!this.write(m, { to, payload: a.text }, null)) throw new RuntimeError("OFFLINE", "the cluster link is down");
       return { state: "sent", to, plain: true, note: "plain text: unencrypted, no receipts, no retry" };
     }
 
-    const since = Date.now() - 60_000;
-    const recent = this.store.get<{ n: number }>("SELECT COUNT(*) n FROM outbox WHERE cluster=? AND agent=? AND peer=? AND created_at>=?", m.cluster, m.agent, to, since)?.n ?? 0;
-    if (recent >= this.limits.sendsPerMinutePeer) throw new RuntimeError("RATE_LIMIT", `more than ${this.limits.sendsPerMinutePeer} messages a minute to ${to}; wait before sending again`);
-
-    const hop = this.hopFor(m, reply, thread);
-    if (thread && hop > 1 && this.store.threadStatus(m.cluster, m.agent, thread) === "stopped")
+    let hop = this.hopFor(m, reply, thread);
+    const previous = thread && this.store.get<{updated_at:number;peer:string;hop:number}>("SELECT updated_at,peer,hop FROM threads WHERE cluster=? AND agent=? AND thread=?", m.cluster, m.agent, thread);
+    if (previous && previous.updated_at >= this.lastPersonAt) hop = Math.max(hop, previous.hop + 1);
+    if (previous && previous.peer !== to) throw new RuntimeError("BAD_TARGET", "Thread belongs to another peer");
+    if (thread && previous && (hop > 1 || this.lastPersonAt <= previous.updated_at) && this.store.threadStatus(m.cluster, m.agent, thread) === "stopped")
       throw new RuntimeError("THREAD_STOPPED", `thread ${thread} was stopped after reaching the limit on autonomous exchanges; tell the person, who can continue it`);
     if (hop > this.limits.hopLimit)
       throw new RuntimeError("HOP_LIMIT", `this would be exchange ${hop} without a person on thread ${thread}; the limit is ${this.limits.hopLimit}. Tell the person instead of answering.`);
@@ -820,6 +890,7 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
       from: m.agent, type, text: a.text, thread, reply_to: a.reply_to ?? null, priority: a.priority, references: a.references,
       project: a.project, requires_response: a.requires_response ?? (type === "question" || type === "request" ? true : undefined), hop, expires_in: a.expires_in,
     });
+    if (Buffer.byteLength(JSON.stringify(env)) > 48000) throw new RuntimeError("SIZE", "Sealed message exceeds the frame budget");
     if (hop === 1 && thread) this.store.setThreadStatus(m.cluster, m.agent, thread, "open");
     this.store.touchThread(m.cluster, m.agent, env.thread, to, hop, a.text);
     const row: OutboxRow = {
@@ -842,9 +913,11 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
 
   private sweep(): void {
     if (this.stopped) return;
+    if (this.rosterChanges.length > 32) this.rosterChanges.splice(0, this.rosterChanges.length - 32);
     const now = Date.now();
     const secs = nowSecs();
     for (const m of this.members.values()) {
+      for (const [peer, at] of m.stateSent) if (now - at >= this.limits.stateMinMs) m.stateSent.delete(peer);
       for (const row of this.store.unconfirmed(m.cluster, m.agent)) {
         if (row.expires_at <= secs) {
           this.store.run("UPDATE outbox SET state='expired', updated_at=? WHERE id=?", now, row.id);
@@ -874,7 +947,7 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
     return framePeerMessage(env, {
       peer: r.peer,
       kind: peer?.kind ?? "unknown",
-      trust: this.trust(m, r.peer),
+      trust: r.k.startsWith("plain") ? "receive" : this.trust(m, r.peer),
       cluster: m.cluster,
       clusterName: m.row.name,
       plain: r.k.startsWith("plain"),
@@ -882,8 +955,22 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
     });
   }
 
+  // Check again at consumption: policy and time may have changed since receipt.
+  private visible(m: Member, r: InboxRow, env = JSON.parse(r.envelope) as Envelope): boolean {
+    const reason = env.expires_at <= nowSecs() ? "expired" :
+      trustRank(this.trust(m, r.peer)) < trustRank(requiredLevel(r.type)) ? "trust_level" : null;
+    if (!reason) return true;
+    if (r.surfaced_at === null) {
+      this.store.run("UPDATE inbox SET wake=0, surfaced_at=?, receipt='refused', receipt_reason=? WHERE cluster=? AND agent=? AND id=?",
+        Date.now(), reason, m.cluster, m.agent, r.id);
+      const peer = m.peers.get(r.peer);
+      if (peer && r.k === "dm") this.sendReceipt(m, peer, r.id, r.thread, "refused", reason);
+    }
+    return false;
+  }
+
   private pendingWake(m: Member): InboxRow[] {
-    return this.store.all<InboxRow>("SELECT * FROM inbox WHERE cluster=? AND agent=? AND wake=1 ORDER BY received_at", m.cluster, m.agent);
+    return this.store.all<InboxRow>("SELECT * FROM inbox WHERE cluster=? AND agent=? AND wake=1 ORDER BY received_at LIMIT 32", m.cluster, m.agent);
   }
 
   private refuseLimit(m: Member, r: InboxRow, what: string): void {
@@ -899,22 +986,23 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
   /** Start a turn for the messages that may wake this session, within the limits. */
   async pumpWake(): Promise<void> {
     if (this.stopped || this.pumping || !this.waker || this.activation.active || !this.waker.ready()) return;
+    if (this.store.sessionCount(this.project, this.kind, this.instance, this.sessionId, Date.now() - this.limits.cooldownMs) > 0) return;
     if (Date.now() - this.activation.lastAt < this.limits.cooldownMs) return; // the sweep comes back; arrivals meanwhile are batched
     this.pumping = true;
     try {
       const hourAgo = Date.now() - 3600_000;
-      const secs = nowSecs();
       const chosen: { m: Member; r: InboxRow; env: Envelope }[] = [];
       for (const m of this.members.values()) {
         const rows = this.pendingWake(m);
         if (!rows.length) continue;
-        const overSession = this.store.activationsSince(m.cluster, m.agent, hourAgo) >= this.limits.activationsPerHourSession;
+        const overSession = this.store.sessionCount(this.project, this.kind, this.instance, this.sessionId, hourAgo) >= this.limits.activationsPerHourSession;
         for (const r of rows) {
           const env = JSON.parse(r.envelope) as Envelope;
-          if (env.expires_at <= secs) {
-            this.store.run("UPDATE inbox SET wake=0, surfaced_at=?, receipt='refused', receipt_reason='expired' WHERE cluster=? AND agent=? AND id=?", Date.now(), m.cluster, m.agent, r.id);
-            const p = m.peers.get(r.peer);
-            if (p) this.sendReceipt(m, p, r.id, r.thread, "refused", "expired");
+          if (!this.visible(m, r, env)) continue;
+          if (trustRank(this.trust(m, r.peer)) < trustRank("communicate")) {
+            this.store.run("UPDATE inbox SET wake=0 WHERE cluster=? AND agent=? AND id=?", m.cluster, m.agent, r.id);
+          } else if (this.store.threadStatus(m.cluster, m.agent, r.thread) === "stopped") {
+            this.refuseLimit(m, r, "Thread stopped.");
           } else if (overSession) this.refuseLimit(m, r, `This session was woken ${this.limits.activationsPerHourSession} times in an hour, the limit.`);
           else if (this.store.activationsSince(m.cluster, m.agent, hourAgo, r.peer) >= this.limits.activationsPerHourPeer)
             this.refuseLimit(m, r, `${r.peer} woke this session ${this.limits.activationsPerHourPeer} times in an hour, the limit.`);
@@ -924,11 +1012,27 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
       if (!chosen.length) return;
       const rank = (p: string): number => (p === "high" ? 0 : p === "normal" ? 1 : 2);
       chosen.sort((a, b) => rank(a.env.priority) - rank(b.env.priority) || a.r.received_at - b.r.received_at);
-      const text = chosen.map((c) => this.frameRow(c.m, c.r)).join("\n\n");
-      const ok = await this.waker.deliver({ text, items: chosen.map((c) => ({ cluster: c.m.cluster, agent: c.m.agent, id: c.r.id, peer: c.r.peer, thread: c.r.thread })) });
-      if (!ok) return;
+      const frames: string[] = [];
+      let bytes = 0;
+      for (const c of chosen) {
+        const part = this.frameRow(c.m, c.r);
+        bytes += Buffer.byteLength(part);
+        if (frames.length && (bytes > 52000 || frames.length >= 8)) break;
+        frames.push(part);
+      }
+      chosen.length = frames.length;
+      const text = frames.join("\n\n");
+      const waker = this.waker;
+      const items = chosen.map((c) => ({ cluster: c.m.cluster, agent: c.m.agent, id: c.r.id, peer: c.r.peer, thread: c.r.thread }));
+      const ok = await waker.deliver({ text, items }).catch(() => false);
+      if (this.stopped || this.waker !== waker) return;
+      if (!ok) {
+        this.activation.lastAt = Date.now();
+        return;
+      }
       const now = Date.now();
       this.activation = { active: true, startedAt: now, lastAt: now, maxHop: Math.max(...chosen.map((c) => c.env.hop)) };
+      this.store.run("INSERT INTO session_budget VALUES(?,?,?,?,?)", this.project, this.kind, this.instance, this.sessionId ?? "", now);
       const counted = new Set<string>();
       for (const c of chosen) {
         this.markDelivered(c.m, c.r, this.waker.confirms !== false);
@@ -974,19 +1078,21 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
    * changes since the last one, and notices for the person. Attaching a
    * message to a turn in progress is what a `session` receipt reports.
    */
-  drain(max = 20): { messages: string[]; more: number; roster: string[]; notices: string[] } {
+  drain(max = 8): { messages: string[]; more: number; roster: string[]; notices: string[] } {
     const messages: string[] = [];
     const notices: string[] = [];
     let more = 0;
     for (const m of this.members.values()) {
-      const rows = this.store.all<InboxRow>("SELECT * FROM inbox WHERE cluster=? AND agent=? AND surfaced_at IS NULL ORDER BY received_at", m.cluster, m.agent);
+      const rows = this.store.all<InboxRow>("SELECT * FROM inbox WHERE cluster=? AND agent=? AND surfaced_at IS NULL ORDER BY received_at LIMIT 64", m.cluster, m.agent);
+      if (rows.length === 64) more += this.store.get<{n:number}>("SELECT COUNT(*) n FROM inbox WHERE cluster=? AND agent=? AND surfaced_at IS NULL", m.cluster, m.agent)!.n - 64;
       for (const r of rows) {
-        if (messages.length >= max) {
+        if (!this.visible(m, r)) continue;
+        if (messages.length >= max || messages.join("").length >= 24000) {
           more++;
           continue;
         }
         messages.push(this.frameRow(m, r));
-        if (r.wake === 1) this.markDelivered(m, r);
+        if (r.wake === 1) this.markDelivered(m, r, false);
         else this.store.run("UPDATE inbox SET surfaced_at=? WHERE cluster=? AND agent=? AND id=?", Date.now(), m.cluster, m.agent, r.id);
       }
       notices.push(...this.store.takeNotices(m.cluster, m.agent));
@@ -1006,14 +1112,14 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
     if (a.unread_only) where.push("surfaced_at IS NULL");
     const rows = this.store.all<InboxRow>(`SELECT * FROM inbox WHERE ${where.join(" AND ")} ORDER BY received_at DESC LIMIT ?`, ...p, Math.min(Math.max(a.limit ?? 20, 1), 100));
     const now = Date.now();
-    return rows.reverse().map((r) => {
+    return rows.reverse().filter((r) => this.visible(m, r)).map((r) => {
       const e = JSON.parse(r.envelope) as Envelope;
       if (r.surfaced_at === null) {
-        if (r.wake === 1) this.markDelivered(m, r);
+        if (r.wake === 1) this.markDelivered(m, r, false);
         else this.store.run("UPDATE inbox SET surfaced_at=? WHERE cluster=? AND agent=? AND id=?", now, m.cluster, m.agent, r.id);
       }
       return {
-        id: r.id, from: r.peer, trust: this.trust(m, r.peer), type: r.type, thread: r.thread, hop: e.hop, ts: e.ts,
+        id: r.id, from: r.peer, trust: r.k.startsWith("plain") ? "receive" : this.trust(m, r.peer), type: r.type, thread: r.thread, hop: e.hop, ts: e.ts,
         ...(r.k !== "dm" ? { channel: r.k === "grp" ? "broadcast" : "plain text (unencrypted)" } : {}),
         ...(e.reply_to ? { reply_to: e.reply_to } : {}),
         ...(e.references ? { references: e.references } : {}),
@@ -1025,19 +1131,19 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
 
   conversation(a: { cluster?: string; thread: string; limit?: number }): Record<string, unknown> {
     const m = this.member(a.cluster);
-    const ins = this.store.all<InboxRow>("SELECT * FROM inbox WHERE cluster=? AND agent=? AND thread=? AND (receipt_reason IS NULL OR receipt_reason='limit')", m.cluster, m.agent, a.thread);
-    const outs = this.store.all<OutboxRow>("SELECT * FROM outbox WHERE cluster=? AND agent=? AND thread=?", m.cluster, m.agent, a.thread);
+    const ins = this.store.all<InboxRow>("SELECT * FROM inbox WHERE cluster=? AND agent=? AND thread=? AND (receipt_reason IS NULL OR receipt_reason='limit') ORDER BY received_at DESC LIMIT 50", m.cluster, m.agent, a.thread);
+    const outs = this.store.all<OutboxRow>("SELECT * FROM outbox WHERE cluster=? AND agent=? AND thread=? ORDER BY created_at DESC LIMIT 50", m.cluster, m.agent, a.thread);
     const items = [
-      ...ins.map((r) => {
+      ...ins.filter((r) => this.visible(m, r)).map((r) => {
         const e = JSON.parse(r.envelope) as Envelope;
-        return { ts: e.ts, at: r.received_at, id: r.id, from: r.peer, type: r.type, hop: e.hop, peer_text: e.text ?? "" };
+        return { ts: e.ts, at: r.received_at, id: r.id, from: r.peer, channel: r.k, trust: r.k.startsWith("plain") ? "receive" : this.trust(m, r.peer), type: r.type, hop: e.hop, peer_text: e.text ?? "" };
       }),
       ...outs.map((r) => {
         const e = JSON.parse(r.envelope) as Envelope;
         return { ts: e.ts, at: r.created_at, id: r.id, from: m.agent, to: r.peer, type: r.type, hop: e.hop, delivery: r.state, text: e.text ?? "" };
       }),
     ].sort((x, y) => x.at - y.at);
-    return { thread: a.thread, status: this.store.threadStatus(m.cluster, m.agent, a.thread), messages: items.slice(-(a.limit ?? 30)).map(({ at: _at, ...rest }) => rest) };
+    return { thread: a.thread, status: this.store.threadStatus(m.cluster, m.agent, a.thread), messages: items.slice(-Math.min(50, Math.max(1, a.limit ?? 30))).map(({ at: _at, ...rest }) => rest) };
   }
 
   delivery(a: { cluster?: string; id?: string; limit?: number }): Record<string, unknown>[] {
@@ -1060,7 +1166,7 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
       const seen = new Set<string>();
       for (const r of rows) {
         const e = JSON.parse(r.envelope) as Envelope;
-        if (seen.has(r.thread) || !(e.requires_response || e.type === "question" || e.type === "request")) continue;
+        if (!this.visible(m, r, e) || seen.has(r.thread) || !(e.requires_response || e.type === "question" || e.type === "request")) continue;
         seen.add(r.thread);
         out.push({ thread: r.thread, from: r.peer, type: r.type, id: r.id, status: this.store.threadStatus(m.cluster, m.agent, r.thread) });
       }

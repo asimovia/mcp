@@ -5,23 +5,24 @@
  * `--headless` keeps it running without the interface (automation, tests).
  */
 
+import { readFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { ControlServer } from "../runtime/control.js";
 import { Runtime, controlSocketFor } from "../runtime/runtime.js";
 import { attachControl } from "../mcp/server.js";
 import { appServerSocket, ensureAppServer, mcpOverrides, stopAppServer, CodexWaker, type AppServerClient } from "../adapters/codex.js";
 import { projectDir } from "../paths.js";
-import { log } from "../log.js";
+import { log, redact } from "../log.js";
 import { flag, type Args } from "./args.js";
 
-const say = (s: string): void => void process.stderr.write(`meshkore: ${s}\n`);
+const say = (s: string): void => void process.stderr.write(`meshkore: ${redact(s)}\n`);
 
 export async function launchCodex(a: Args): Promise<number> {
   const project = projectDir(flag(a, "project"));
   const codexBin = flag(a, "codex-bin") ?? process.env.MESHKORE_CODEX_BIN ?? "codex";
   const model = flag(a, "model") ?? process.env.MESHKORE_CODEX_MODEL;
   const headless = a.flags.headless === true;
-  const toolApproval = flag(a, "tool-approval") ?? "approve";
+  if (a.flags["tool-approval"]) throw new Error("Configure tool approvals in the host");
   const rt = new Runtime({ project, kind: "codex" });
   const ctlPath = controlSocketFor(rt.instance);
   const ctl = new ControlServer(ctlPath);
@@ -29,26 +30,30 @@ export async function launchCodex(a: Args): Promise<number> {
   await ctl.listen();
   rt.start(ctlPath, "launcher");
   try {
-    const invite = flag(a, "invite");
+    const invite = a.flags["invite-stdin"] === true ? readFileSync(0, "utf8").trim() : undefined;
     const create = flag(a, "create");
-    if (invite && !rt.members.size) rt.join(invite, flag(a, "name"));
-    if (create && !rt.members.size) say(`created cluster; invite for the other agents: ${(await rt.createCluster(create, flag(a, "name"))).invite}`);
+    if (invite && !rt.members.size) {
+      const result = rt.join(invite, flag(a, "name"));
+      await rt.connectionState(result.cluster);
+    }
+    if (create && !process.stderr.isTTY) throw new Error("Use a private terminal for creation");
+    if (create && !rt.members.size) process.stderr.write(`Private invite: ${(await rt.createCluster(create, flag(a, "name"))).invite}\n`);
   } catch (e) {
     say((e as Error).message);
   }
   await rt.settle(6000);
   const m = [...rt.members.values()][0];
   if (!m) {
-    say("this project's Codex identity is not in any cluster: pass --invite <mk1…> (or --create <name>), or run `meshkore-mcp connect codex` first");
+    say("this project's Codex identity is not in any cluster: pass --invite-stdin (or --create <name>), or run `meshkore-mcp connect codex` first");
     rt.stop();
     ctl.close();
     return 1;
   }
-  const sock = appServerSocket(project);
+  const sock = appServerSocket(project + ":" + rt.instance);
   const self = process.argv[1] as string;
   let server: Awaited<ReturnType<typeof ensureAppServer>>;
   try {
-    server = await ensureAppServer(sock, { codexBin, config: mcpOverrides(process.execPath, [self], project, toolApproval === "prompt" ? null : toolApproval) });
+    server = await ensureAppServer(sock, { codexBin, config: mcpOverrides(process.execPath, [self], project, rt.instance) });
   } catch (e) {
     say(`could not start codex app-server: ${(e as Error).message}`);
     rt.stop();
@@ -69,7 +74,7 @@ export async function launchCodex(a: Args): Promise<number> {
       say("lost the app-server; reconnecting");
       const retry = async (): Promise<void> => {
         try {
-          server = await ensureAppServer(sock, { codexBin, config: mcpOverrides(process.execPath, [self], project, toolApproval === "prompt" ? null : toolApproval) });
+          server = await ensureAppServer(sock, { codexBin, config: mcpOverrides(process.execPath, [self], project, rt.instance) });
           await wire(server.client);
         } catch (e) {
           log("warn", "app-server reconnect failed", { err: (e as Error).message });

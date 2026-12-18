@@ -92,8 +92,9 @@ test("a failed turn sets the agent's status to degraded, and the peer sees it", 
   const { peer, codex } = await setup({ fail: true });
   peer.send({ to: "codex-dev", text: "hello" });
   await until(() => codex.getState().status === "degraded", 3000, "degraded");
-  assert.match(String(codex.getState().task), /model not available/);
+  assert.equal(codex.getState().task, "last turn failed");
   await until(() => peer.peersOf()[0]?.status === "degraded", 15000, "peer sees degraded");
+  assert.doesNotMatch(JSON.stringify(peer.peersOf()), /model not available/);
 });
 
 test("no login: authentication_required, and the session is never woken", async () => {
@@ -132,5 +133,6 @@ test("the launcher starts an app-server through the codex binary, with the MCP s
   cleanup.push(() => again.client.close());
   assert.equal(again.child, null);
   const o = mcpOverrides("/usr/bin/node", ["/a b/m.mjs"], "/p");
+  assert.ok(!o.some((v) => v.includes("approval_mode")));
   assert.deepEqual(o[1], 'mcp_servers.meshkore.args=["/a b/m.mjs"]');
 });

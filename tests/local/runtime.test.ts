@@ -261,3 +261,103 @@ test("a meeting point without meta: no capable peers, and the runtime says so", 
   a.stop();
   await old.stop();
 });
+
+test("reading a tool result is not a host acknowledgement and revocation suppresses queued wakes", async () => {
+  const { a, b, cluster } = await pair();
+  const id = a.send({ to: "codex-web", text: "read only" }).id as string;
+  await until(() => outState(a, id) === "received_by_runtime");
+  assert.equal(b.drain().messages.length, 1);
+  await sleep(100);
+  assert.equal(outState(a, id), "received_by_runtime");
+  a.send({ to: "codex-web", text: "pending" });
+  await until(() => b.hasPendingWake());
+  b.store.setTrust(cluster, "claude-api", "observe");
+  const woke = wakerFor(b);
+  await b.pumpWake();
+  assert.equal(woke.length, 0);
+  assert.equal(b.inbox({}).length, 0);
+  assert.equal(b.drain().messages.length, 0);
+});
+
+test("expired inbox rows never surface and incorrect target or disclosure fails closed", async () => {
+  const { a, b, invite } = await pair();
+  assert.throws(() => a.send({ to: "codex-web", text: invite }), /credentials/);
+  assert.throws(() => a.send({ to: "codex-web", text: "clear", plain: true }), /plain text/);
+  assert.throws(() => a.send({ to: "codex-web", text: "界".repeat(32000) }), /budget/);
+  const sent = a.send({ to: "codex-web", text: "expires", expires_in: 1 });
+  await until(() => b.hasPendingWake());
+  assert.throws(() => b.send({ reply_to: String(sent.id), to: "someone", text: "redirect" }), /Reply/);
+  await sleep(1100);
+  assert.equal(b.drain().messages.length, 0);
+  assert.equal(b.inbox({}).length, 0);
+  assert.deepEqual(b.conversation({thread: String(sent.thread)}).messages, []);
+});
+
+test("broadcast finishes on relay ACK without waiting for a DM receipt", async () => {
+  const { a } = await pair();
+  const id = a.send({broadcast:true, text:"announcement"}).id as string;
+  await until(() => outState(a, id) === "relay_acknowledged");
+  assert.equal(a.clusters()[0]?.waiting_to_send, 0);
+});
+
+test("a peer starting again at hop one cannot reopen a stopped thread", async () => {
+  const {a, b, cluster} = await pair();
+  const first = a.send({to:"codex-web", text:"one"});
+  await until(() => b.hasPendingWake());
+  b.drain();
+  b.store.setThreadStatus(cluster, "codex-web", String(first.thread), "stopped");
+  await sleep(20);
+  a.personPrompt();
+  const again = a.send({to:"codex-web", thread:String(first.thread), text:"two"});
+  assert.equal(again.hop, 1);
+  await until(() => outState(a, String(again.id)) === "failed");
+  assert.equal(b.store.threadStatus(cluster, "codex-web", String(first.thread)), "stopped");
+  assert.equal(b.hasPendingWake(), false);
+});
+
+test("a negative acknowledgement keeps the scheduled retry", async () => {
+  const {a} = await pair();
+  const member = [...a.members.values()][0]!;
+  await until(() => member.acks.length === 0);
+  const old = member.link.send.bind(member.link);
+  member.link.send = () => true;
+  try {
+    const id = String(a.send({to:"codex-web", text:"queued for retry"}).id);
+    member.link.emit("frame", {kind:"ack", delivered:0});
+    await sleep(120);
+    const row = a.store.outbox(id)!;
+    assert.equal(row.attempts, 1);
+    assert.ok(row.next_at);
+  } finally { member.link.send = old; }
+});
+
+test("peer fields cannot enter developer instructions or unframed roster changes", async () => {
+  const { instructions, updatesBlock } = await import("../../src/local/mcp/awareness.js");
+  const { a, b } = await pair();
+  a.setState({role:"untrusted-role", task:"untrusted-task"});
+  await until(() => b.peersOf()[0]?.task === "untrusted-task");
+  assert.doesNotMatch(instructions(b) + updatesBlock(b), /untrusted-role|untrusted-task/);
+});
+
+test("disconnect refuses to overwrite user edits and keeps backups for recovery", async () => {
+  const { connect, disconnect } = await import("../../src/local/cli/onboarding.js");
+  const { readFileSync, writeFileSync, existsSync } = await import("node:fs");
+  const path = project("wiring");
+  const file = join(path, ".mcp.json");
+  const original = JSON.stringify({mcpServers:{other:{command:"example"}}});
+  writeFileSync(file, original);
+  const x = new Runtime({project:path, kind:"claude-code", relay:base});
+  x.start();
+  try { await x.createCluster("local", "config-check"); } finally { x.stop(); }
+  const opts = { _: ["connect", "claude"], flags:{project:path} };
+  await connect(opts);
+  const installed = readFileSync(file,"utf8");
+  assert.match(installed, /meshkore/);
+  writeFileSync(file, original + "\n");
+  await assert.rejects(disconnect(opts), /changed after setup/);
+  assert.equal(readFileSync(file,"utf8"),original+"\n");
+  writeFileSync(file, installed);
+  await disconnect(opts);
+  assert.equal(readFileSync(file,"utf8"), original);
+  assert.equal(existsSync(join(path,".claude","settings.local.json")),false);
+});

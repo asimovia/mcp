@@ -81,6 +81,7 @@ export interface NewMessage {
 
 export function newEnvelope(m: NewMessage, ts: number = nowSecs()): Envelope {
   const type = m.type ?? "message";
+  if (m.thread && !UUID.test(m.thread)) throw new Error("invalid thread id");
   if (!ALL_TYPES.includes(type)) throw new Error(`unknown message type '${type}'`);
   if (m.text !== undefined && m.text.length > TEXT_MAX) throw new Error(`text exceeds ${TEXT_MAX} characters; send larger material by reference`);
   const id = uuidv7();
@@ -117,7 +118,7 @@ export function stateEnvelope(from: string, state: PeerState, ts = nowSecs()): E
   return e;
 }
 
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 /** Structural validation of a decrypted envelope. Returns null when it is not one. */
 export function parseEnvelope(json: string): Envelope | null {
@@ -133,7 +134,10 @@ export function parseEnvelope(json: string): Envelope | null {
   if (typeof o.type !== "string" || !ALL_TYPES.includes(o.type)) return null;
   if (typeof o.from !== "string" || !o.from) return null;
   if (typeof o.ts !== "number" || !Number.isFinite(o.ts)) return null;
-  if (o.reply_to != null && typeof o.reply_to !== "string") return null;
+  if (o.reply_to != null && (typeof o.reply_to !== "string" || !UUID.test(o.reply_to))) return null;
+  if (!Number.isSafeInteger(o.ts) || !Number.isSafeInteger(o.hop) || Number(o.hop) < 1) return null;
+  if (o.expires_at != null && !Number.isSafeInteger(o.expires_at)) return null;
+  if (!["low", "normal", "high"].includes(String(o.priority))) return null;
   if (o.text != null && (typeof o.text !== "string" || o.text.length > TEXT_MAX)) return null;
   const ts = o.ts;
   const e = o as unknown as Envelope;

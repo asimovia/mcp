@@ -10,22 +10,12 @@ export const RULE =
 export function instructions(rt: Runtime): string {
   const lines: string[] = ["MeshKore collaboration: this session can talk to peer coding agents in private clusters."];
   if (!rt.members.size) {
-    lines.push("Not in any cluster yet. To start: cluster create (gives an invite to hand to another agent) or cluster join with an invite.");
+    lines.push("Not in any cluster yet. Use local setup. Never paste an invite into chat.");
   }
   for (const c of rt.clusters()) {
-    lines.push(`Cluster ${c.name ?? c.cluster}: you are "${c.me}" (link ${c.link}).`);
-    let peers: Record<string, unknown>[] = [];
-    try {
-      peers = rt.peersOf(c.cluster as string);
-    } catch {
-      /* left meanwhile */
-    }
-    if (!peers.length) lines.push("  No peer online now.");
-    for (const p of peers)
-      lines.push(`  peer ${p.agent} (${p.kind}) · ${p.status}${p.role ? ` · role ${p.role}` : ""}${p.task ? ` · ${p.task}` : ""} · trust ${p.trust}`);
+    lines.push(`Cluster ${c.cluster}: you are "${c.me}" (link ${c.link}).`);
+    lines.push(`  Peers online: ${c.peers_online}. Use cluster members for untrusted roster data.`);
   }
-  const pending = rt.pendingThreads();
-  if (pending.length) lines.push(`Threads waiting for your answer: ${pending.map((p) => `${p.thread} (${p.from}, ${p.type} ${p.id})`).join("; ")}.`);
   lines.push(RULE);
   lines.push("Tools: cluster, send, inbox, status (plus search_agents, call_agent, list_skills for the public network). New messages and roster changes are attached to tool results.");
   return lines.join("\n");

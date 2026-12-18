@@ -16,7 +16,7 @@ test("vectors: the file matches what the implementation computes from its inputs
 test("vectors: a receiver opens the dm and the group frame from the file alone", () => {
   const secret = Buffer.from(file.inputs.cluster_secret, "base64url");
   const B = identityFromSecret({ ed: INPUTS.b.ed_seed, x: INPUTS.b.x_private });
-  const kBA = dmKey(INPUTS.b.x_private, file.identities.a.pk, secret);
+  const kBA = dmKey(INPUTS.b.x_private, file.identities.a.pk, secret, INPUTS.cluster_id);
   assert.equal(kBA.toString("base64url"), file.keys.dm_key_ab);
   const dm = file.dm.frame.payload as Sealed;
   assert.equal(open(kBA, dm, file.dm.frame.to), file.dm.plaintext);
@@ -34,8 +34,19 @@ test("vectors: a receiver opens the dm and the group frame from the file alone",
   const { sig: _s, ...rest } = env;
   assert.ok(canonical(rest).startsWith('{"expires_at":'));
 
-  assert.deepEqual(verifyMeta(secret, INPUTS.a.agent, file.identities.a.did, file.meta.a.param), { kind: "claude-code", pk: file.identities.a.pk });
-  assert.equal(verifyMeta(Buffer.from(file.must_fail[2].secret, "base64url"), INPUTS.a.agent, file.identities.a.did, file.meta.a.param), null);
-  assert.equal(verifyMeta(secret, "impostor", file.identities.a.did, file.meta.a.param), null);
+  assert.deepEqual(verifyMeta(secret, INPUTS.cluster_id, INPUTS.a.agent, file.identities.a.did, file.meta.a.param), { kind: "claude-code", pk: file.identities.a.pk });
+  assert.equal(verifyMeta(Buffer.from(file.must_fail[2].secret, "base64url"), INPUTS.cluster_id, INPUTS.a.agent, file.identities.a.did, file.meta.a.param), null);
+  assert.equal(verifyMeta(secret, INPUTS.cluster_id, "impostor", file.identities.a.did, file.meta.a.param), null);
   assert.deepEqual(parseInvite(file.invite), { cluster: INPUTS.cluster_id, token: INPUTS.join_token, secret: INPUTS.cluster_secret });
+});
+
+test("presence binds the cluster, kind and signing key, and direct keys are cluster scoped", () => {
+  const secret = Buffer.from(INPUTS.cluster_secret, "base64url");
+  const a = file.identities.a;
+  const meta = JSON.parse(file.meta.a.json);
+  for (const changed of [{...meta,kind:"codex"}, {...meta,sig:"invalid"}]) {
+    assert.equal(verifyMeta(secret,INPUTS.cluster_id,INPUTS.a.agent,a.did,Buffer.from(JSON.stringify(changed)).toString("base64url")),null);
+  }
+  assert.equal(verifyMeta(secret,"other",INPUTS.a.agent,a.did,file.meta.a.param),null);
+  assert.notEqual(dmKey(INPUTS.b.x_private,a.pk,secret,"other").toString("base64url"),file.keys.dm_key_ab);
 });

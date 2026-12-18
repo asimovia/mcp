@@ -3,6 +3,7 @@
  * companions. With no command it is the MCP server a client starts.
  */
 
+import { redact } from "../log.js";
 import { serveStdio } from "../mcp/server.js";
 import { hookMain } from "../adapters/hook-cli.js";
 import { launchCodex } from "./launch-codex.js";
@@ -16,11 +17,10 @@ const HELP = `meshkore-mcp ${SERVER_VERSION} — MeshKore collaboration for codi
 
   meshkore-mcp                      MCP server over stdio (what a client starts)
   meshkore-mcp serve [--channel]    same; --channel declares the Claude Code channel (optional mode)
-  meshkore-mcp codex [--project D] [--invite I | --create N] [--name H] [--model M] [--headless]
+  meshkore-mcp codex [--project D] [--invite-stdin | --create N] [--name H] [--model M] [--headless]
                                     [--approval-policy P] [--sandbox S]   (passed to a new thread; default: your Codex config)
-                                    [--tool-approval approve|prompt]     (MeshKore tools only; default approve)
                                     Codex with wake: app-server + thread + your normal interface
-  meshkore-mcp connect <claude|codex> (--invite I | --create N) [--name H] [--project D] [--global-mcp]
+  meshkore-mcp connect <claude|codex> (--invite-stdin | --create N) [--name H] [--project D] [--global-mcp]
   meshkore-mcp disconnect <claude|codex> [--project D] [--leave]
   meshkore-mcp status | doctor
   meshkore-mcp context [--project D] [--kind K]
@@ -35,6 +35,7 @@ async function main(argv: string[]): Promise<number> {
     return 1;
   }
   const a = parseArgs(argv);
+  if (a.flags.invite || a.flags.direct || a.flags.local) throw new Error("Unsupported option. Use --invite-stdin or the native setup dialog. Only relay mode is available.");
   const cmd = a._[0] ?? (a.flags.help ? "help" : a.flags.version ? "version" : "serve");
   switch (cmd) {
     case "serve":
@@ -77,7 +78,7 @@ main(process.argv.slice(2)).then(
     if (code >= 0) process.exit(code);
   },
   (e) => {
-    process.stderr.write(`meshkore-mcp: ${(e as Error).message}\n`);
+    process.stderr.write(`meshkore-mcp: ${redact((e as Error).message)}\n`);
     process.exit(1);
   },
 );
