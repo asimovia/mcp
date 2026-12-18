@@ -15,6 +15,7 @@ import { randomBytes } from "node:crypto";
 import { basename } from "node:path";
 import { log, registerSecret, redact } from "../log.js";
 import { projectDir, socketPath } from "../paths.js";
+import { ProjectPolicy, type PolicySource } from "./project-policy.js";
 import { generateIdentity, identityFromSecret, signEd25519, type Identity } from "../crypto/keys.js";
 import { dmKey, encodeMeta, grpKey, isSealed, open, seal, signEnvelope, verifyEnvelopeSig, verifyMeta } from "../crypto/seal.js";
 import {
@@ -115,6 +116,8 @@ export interface RuntimeOptions {
   timing?: Partial<Timing>;
   linkTiming?: Partial<LinkTiming>;
   relay?: string;
+  /** How long the project's `peers` row is cached (default one minute). */
+  policyTtlMs?: number;
 }
 
 export interface SendArgs {
@@ -187,6 +190,7 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
   constructor(o: RuntimeOptions = {}) {
     super();
     this.project = projectDir(o.project);
+    this.policy = new ProjectPolicy(this.project, o.policyTtlMs);
     this.kind = o.kind || process.env.MESHKORE_KIND || "mcp";
     this.ownStore = !o.store;
     this.store = o.store ?? new Store();
@@ -413,9 +417,19 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
     return { cluster: m.cluster, agent: m.agent };
   }
 
+  /** The project's `peers` row when it exists (it decides), else this machine's local settings. */
+  readonly policy: ProjectPolicy;
+
   trust(m: Member, peer: string): TrustLevel {
+    const fromProject = this.policy.levelFor(peer, m.peers.get(peer)?.did);
+    if (fromProject) return fromProject;
+    if (this.policy.get().source === "project") return m.isPrivate ? DEFAULT_TRUST_PRIVATE : "receive";
     const l = this.store.trustOf(m.cluster, peer);
     return isTrustLevel(l) ? l : m.isPrivate ? DEFAULT_TRUST_PRIVATE : "receive";
+  }
+
+  trustSource(): PolicySource {
+    return this.policy.get();
   }
 
   peersOf(cluster?: string): Record<string, unknown>[] {
@@ -452,6 +466,7 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
         ...(m.link.state === "ready" && !m.link.features.includes("meta")
           ? { note: "this meeting point does not relay capability metadata: no peer can be verified, so only plain text is possible" }
           : {}),
+        trust_source: this.policy.get().source,
         waiting_to_send: this.store.unconfirmed(m.cluster, m.agent).length,
         unread: this.store.get<{ n: number }>("SELECT COUNT(*) n FROM inbox WHERE cluster=? AND agent=? AND surfaced_at IS NULL", m.cluster, m.agent)?.n ?? 0,
         ...(m.dropped ? { dropped_frames: m.dropped } : {}),

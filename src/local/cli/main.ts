@@ -24,7 +24,8 @@ const HELP = `meshkore-mcp ${SERVER_VERSION} — MeshKore collaboration for codi
   meshkore-mcp disconnect <claude|codex> [--project D] [--leave]
   meshkore-mcp status | doctor
   meshkore-mcp context [--project D] [--kind K]
-  meshkore-mcp trust <cluster> <peer|*> <observe|receive|communicate|collaborate|delegate|default>
+  meshkore-mcp trust [<cluster> <peer|*> <observe|receive|communicate|collaborate|delegate|default>] [--project D]
+                                    (no arguments: which source decides — the project's peers row or local settings)
   meshkore-mcp hook <wait|context|prompt|end>   (run by the Claude Code plugin's hooks)
 `;
 

@@ -18,6 +18,7 @@ import { Store, pidAlive } from "../store/db.js";
 import { backend, deleteSecret, secretAccount } from "../store/secrets.js";
 import { checkFile, projectDir, stateDir, subDir, shortHash } from "../paths.js";
 import { isTrustLevel, TRUST_LEVELS } from "../runtime/policy.js";
+import { readPeersRow, type PolicySource } from "../runtime/project-policy.js";
 import { relayBase } from "../net/relay-api.js";
 import { flag, type Args } from "./args.js";
 
@@ -226,10 +227,17 @@ export async function disconnect(a: Args): Promise<number> {
   return 0;
 }
 
+function describeSource(p: PolicySource, project: string): string {
+  return p.source === "project"
+    ? `trust levels: the project's peers config row decides (${project}); local settings are ignored for this project`
+    : `trust levels: local settings of this machine (${p.why ?? "no project row"}); default communicate in a private cluster`;
+}
+
 export function status(): number {
   const s = new Store();
   const rows = s.memberships();
   if (!rows.length) out("no memberships on this machine");
+  for (const project of [...new Set(rows.map((r) => r.project))]) out(describeSource(readPeersRow(project), project));
   for (const m of rows) {
     const open = s.unconfirmed(m.cluster, m.agent).length;
     const unread = s.get<{ n: number }>("SELECT COUNT(*) n FROM inbox WHERE cluster=? AND agent=? AND surfaced_at IS NULL", m.cluster, m.agent)?.n ?? 0;
@@ -267,13 +275,29 @@ export async function doctor(): Promise<number> {
 
 export function trust(a: Args): number {
   const [, cluster, peer, level] = a._;
-  if (!cluster || !peer || !level || (level !== "default" && !isTrustLevel(level))) {
-    out(`usage: meshkore-mcp trust <cluster> <peer|*> <${TRUST_LEVELS.join("|")}|default>`);
+  const project = projectDir(flag(a, "project"));
+  const source = readPeersRow(project);
+  if (!cluster) {
+    // `meshkore-mcp trust [--project D]`: which source is active, and what it says.
+    out(describeSource(source, project));
+    if (source.row) out(JSON.stringify(source.row, null, 2));
+    else {
+      const s = new Store();
+      for (const r of s.all<{ cluster: string; peer: string; level: string }>("SELECT cluster, peer, level FROM trust ORDER BY cluster, peer"))
+        out(`${r.cluster} ${r.peer}: ${r.level}`);
+      s.close();
+    }
+    return 0;
+  }
+  if (!peer || !level || (level !== "default" && !isTrustLevel(level))) {
+    out(`usage: meshkore-mcp trust [<cluster> <peer|*> <${TRUST_LEVELS.join("|")}|default>] [--project <dir>]`);
     return 1;
   }
   const s = new Store();
   s.setTrust(cluster, peer, level === "default" ? null : level);
   s.close();
-  out(`${peer} in ${cluster}: ${level}`);
+  out(`${peer} in ${cluster}: ${level} (local setting)`);
+  if (source.source === "project")
+    out(`note: this project has a peers config row, which decides; the local setting applies only to projects without one. Change the row with: meshkore.py config set peers …`);
   return 0;
 }
