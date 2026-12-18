@@ -6,9 +6,7 @@
         "${CLAUDE_PLUGIN_ROOT}/server/meshkore-mcp.mjs"
       ],
       "env": {
-        "MESHKORE_KIND": "claude-code",
-        "CLAUDE_PLUGIN_OPTION_RELAY": "${user_config.relay}",
-        "CLAUDE_PLUGIN_OPTION_HOME": "${user_config.home}"
+        "MESHKORE_KIND": "claude-code"
       }
     }
   }

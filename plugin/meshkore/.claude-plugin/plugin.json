@@ -17,20 +17,6 @@
     "url": "https://meshkore.com"
   },
   "icon": "./.claude-plugin/icon.png",
-  "userConfig": {
-    "relay": {
-      "type": "string",
-      "title": "Relay URL",
-      "description": "Relay for new cloud clusters (mode 1). Leave empty for the public MeshKore relay. https, or http on this machine only (e.g. a local test relay at http://127.0.0.1:18787).",
-      "default": ""
-    },
-    "home": {
-      "type": "string",
-      "title": "State directory",
-      "description": "Where MeshKore keeps memberships and keys on this machine. Leave empty for the default; agents that should share a local (mode 3) cluster must use the same one.",
-      "default": ""
-    }
-  },
   "network": {
     "hosts": [
       "api.meshkore.com",

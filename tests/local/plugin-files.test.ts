@@ -41,16 +41,17 @@ test("plugin code is readable, not minified: short lines on average, none huge, 
   assert.match(readFileSync(join(PLUGIN, "server/lib/local/runtime/runtime.js"), "utf8"), /\/\*\*|\/\//);
 });
 
-test("hooks use exec form; manifest declares options, hosts and attribution", () => {
+test("hooks use exec form; manifest declares hosts and attribution, and no options to configure", () => {
   const hooks = JSON.parse(readFileSync(join(PLUGIN, "hooks/hooks.json"), "utf8")) as { hooks: Record<string, { hooks: { command: string; args?: string[] }[] }[]> };
   for (const groups of Object.values(hooks.hooks))
     for (const g of groups) for (const h of g.hooks) assert.deepEqual([h.command, h.args?.[0]], ["node", "${CLAUDE_PLUGIN_ROOT}/server/meshkore-mcp.mjs"]);
   const m = JSON.parse(readFileSync(join(PLUGIN, ".claude-plugin/plugin.json"), "utf8"));
   for (const k of ["author", "homepage", "repository", "license", "icon"]) assert.ok(m[k], k);
-  assert.deepEqual(Object.keys(m.userConfig).sort(), ["home", "relay"]);
+  // Installing asks nothing: the public relay is the default; a person who wants another uses `meshkore config set relay`.
+  assert.equal(m.userConfig, undefined);
   assert.ok(m.network.hosts.includes("api.meshkore.com") && m.network.hosts.includes("mcp.meshkore.com"));
   const mcp = JSON.parse(readFileSync(join(PLUGIN, ".mcp.json"), "utf8"));
-  assert.equal(mcp.mcpServers.meshkore.env.CLAUDE_PLUGIN_OPTION_RELAY, "${user_config.relay}");
+  assert.deepEqual(mcp.mcpServers.meshkore.env, { MESHKORE_KIND: "claude-code" });
 });
 
 test("the plugin's compiled modules match the sources (run npm run build:local)", () => {
