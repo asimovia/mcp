@@ -245,7 +245,9 @@ export class CodexWaker {
     async open() {
         await this.readAuth();
         await this.checkModel();
-        const row = this.rt.store.get("SELECT session_id FROM sessions WHERE kind='codex' AND cluster=? AND agent=? AND project=?", this.o.cluster, this.o.agent, this.rt.project);
+        let row = this.rt.store.get("SELECT session_id FROM sessions WHERE kind='codex' AND cluster=? AND agent=? AND project=?", this.o.cluster, this.o.agent, this.rt.project);
+        // A named session's thread is kept under its named handle: found by team and project.
+        row ??= this.rt.store.get("SELECT session_id FROM sessions WHERE kind='codex' AND cluster=? AND project=? ORDER BY updated_at DESC LIMIT 1", this.o.cluster, this.rt.project);
         if (row) {
             try {
                 await this.client.request("thread/resume", { threadId: row.session_id, ...(this.o.model ? { model: this.o.model } : {}) });
@@ -287,8 +289,11 @@ export class CodexWaker {
     }
     bind(id) {
         this.threadId = id;
-        this.rt.sessionId = id;
-        this.rt.store.setRuntimeSession(this.rt.instance, id);
+        this.rt.bindSession(id);
+        // The thread had a name: this process now speaks under that handle.
+        const now = this.rt.members.get(this.o.cluster);
+        if (now && now.agent !== this.o.agent)
+            this.mapTo(now.cluster, now.agent);
     }
     async readAuth() {
         try {

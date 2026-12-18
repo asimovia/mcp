@@ -225,13 +225,14 @@ test("two sessions of the same client in one project stay isolated", async () =>
   const a2 = rt({ project: p, kind: "claude-code", store: shared });
   await until(() => a2.members.size === 1, 2000, "second session joined");
   const names = [a1, a2].map((r) => [...r.members.values()][0]!.agent).sort();
-  assert.deepEqual(names, ["claude-same", "claude-same-2"]);
+  assert.equal(names[0], "claude-same");
+  assert.match(names[1]!, /^claude-same-[0-9a-f]{4}$/);
   const c = rt({ project: project("other"), kind: "codex" });
   c.join(invite, "codex-other");
   await until(() => c.peersOf().filter((x) => x.secure).length === 2, 3000, "both visible");
   const w1 = wakerFor(a1);
   const w2 = wakerFor(a2);
-  c.send({ to: "claude-same-2", text: "only for the second" });
+  c.send({ to: names[1]!, text: "only for the second" });
   await until(() => w2.length === 1, 3000, "second woken");
   await sleep(200);
   assert.equal(w1.length, 0);

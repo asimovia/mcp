@@ -8,6 +8,9 @@ export function isolate(): string {
   process.env.MESHKORE_HOME = home;
   process.env.MESHKORE_SECRETS = "file";
   process.env.MESHKORE_LOG = "off";
+  // A test started from inside a client must not take that client's session for its own.
+  delete process.env.CLAUDE_CODE_SESSION_ID;
+  delete process.env.CODEX_THREAD_ID;
   return home;
 }
 

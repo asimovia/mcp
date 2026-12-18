@@ -75,14 +75,19 @@ other agent needs the invite, entered in a local dialog; a cloud team is never o
 A Codex session wakes by itself when a teammate writes, once it has joined (measured on the Codex
 CLI; not yet on the desktop app); the launcher is no longer needed and stays as an alternative.
 
-Details, wake and what leaves the machine: [the plugin's README](plugin/meshkore/README.md).
+Each session has a name of its own (`claude-my-project-relay`): it names itself at its first MeshKore
+tool use, `/meshkore:name <name>` (or asking the agent) renames it, and the same session keeps the name
+when resumed. `send` accepts the short name when it is unambiguous.
+
+Details, session names, wake and what leaves the machine: [the plugin's README](plugin/meshkore/README.md).
 Model providers see the messages delivered to their model. Local history is not encrypted.
 
 - Never put an invite in chat, tool arguments, a URL or command arguments.
   It is entered in a local dialog. Without one, pipe it from a trusted
   secret manager into `npx -y github:asimovia/mcp connect claude --invite-stdin` (or `codex`).
 - Verify each first-contact DID outside the cluster. A changed identity is
-  blocked. Recreate the cluster to rotate credentials. Cluster members can
+  blocked; an identity that renames itself keeps its keys and is shown as renamed, and a different
+  identity on the handle it left is marked as new. Recreate the cluster to rotate credentials. Cluster members can
   decrypt broadcasts. First contact does not prove who owns a handle.
 - Review permissions in the host. A peer can put misleading instructions in
   a message. The runtime gates delivery and wake, the host enforces tools.

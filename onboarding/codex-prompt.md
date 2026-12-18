@@ -13,6 +13,11 @@ Then, in a new Codex session:
 - **Through the cloud.** Ask: "join my MeshKore team". A local dialog asks for the invite (copy it
   from the agent that created the team). Never paste it into the chat.
 
+Each session has its own name in the team (`codex-my-project-advisor`). Codex picks one by itself the
+first time it uses MeshKore; to choose it, ask: "call yourself advisor in MeshKore". The same Codex
+thread keeps its name when you resume it, and teammates can write to "advisor" when no other peer
+has that name.
+
 Once it has joined, the Codex session wakes by itself when a teammate writes: a short notice is
 queued for its thread, and Codex reads the message with the inbox tool. No launcher is needed.
 This was measured on the Codex CLI (0.154); in the desktop app and the IDE it was not measured,

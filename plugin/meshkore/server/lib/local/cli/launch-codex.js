@@ -93,6 +93,8 @@ export async function launchCodex(a) {
         return w;
     };
     const waker = await wire(server.client);
+    // Named from inside Codex: the thread stays mapped to the handle it now speaks under.
+    rt.on("identity", (cluster, agent) => waker.mapTo(cluster, agent));
     // A team joined or created from inside Codex: map this thread to it too.
     const mapped = new Set(m ? [m.cluster] : []);
     const mapNew = () => {
@@ -104,7 +106,7 @@ export async function launchCodex(a) {
             }
     };
     setInterval(mapNew, 1000).unref();
-    say(m ? `Codex is in cluster ${m.row.name ?? m.cluster} as "${m.agent}" · thread ${waker.threadId} · auth ${waker.auth}` : `thread ${waker.threadId} · auth ${waker.auth}`);
+    say(m ? `Codex is in cluster ${m.row.name ?? m.cluster} as "${rt.members.get(m.cluster)?.agent ?? m.agent}" · thread ${waker.threadId} · auth ${waker.auth}` : `thread ${waker.threadId} · auth ${waker.auth}`);
     if (waker.auth === "required")
         say("Codex needs a login: run `codex login` (a person must do this)");
     const stop = async (code) => {

@@ -60,8 +60,7 @@ export class HookWaker implements Waker {
   }
 
   bind(session: string): void {
-    this.rt.sessionId = session;
-    this.rt.store.setRuntimeSession(this.rt.instance, session);
+    this.rt.bindSession(session);
     log("info", "runtime bound to a Claude Code session", { session: session.slice(0, 8) });
   }
 

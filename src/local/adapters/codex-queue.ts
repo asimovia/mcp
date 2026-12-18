@@ -172,7 +172,8 @@ export class CodexQueueWaker implements Waker {
   /** At start: the client's environment if it carries the id, else what this membership stored. */
   load(): void {
     const env = parseThreadId(process.env.CODEX_THREAD_ID);
-    if (env) return this.setThread(env, "client");
+    // The environment may be inherited from another Codex process: enough to wake, not to take a session's name.
+    if (env) return this.setThread(env, "client", false);
     let latest: { session_id: string; updated_at: number } | undefined;
     for (const m of this.rt.members.values()) {
       const row = this.rt.store.get<{ session_id: string; updated_at: number }>(
@@ -192,10 +193,12 @@ export class CodexQueueWaker implements Waker {
   }
 
   /** A different id replaces the current one, unless it comes from a weaker source than the current. */
-  setThread(id: string, source: Source): void {
+  setThread(id: string, source: Source, names = source !== "stored"): void {
     const valid = parseThreadId(id);
     if (!valid) return;
     if (this.thread && this.source && RANK[source] < RANK[this.source]) return;
+    // Named by the client's call or by the agent: this thread's own name, if it has one, is taken back.
+    if (names) this.rt.bindSession(valid);
     const changed = valid !== this.thread;
     this.thread = valid;
     this.source = source;

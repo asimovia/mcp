@@ -248,9 +248,14 @@ export class CodexWaker implements Waker {
   async open(): Promise<string> {
     await this.readAuth();
     await this.checkModel();
-    const row = this.rt.store.get<{ session_id: string }>(
+    let row = this.rt.store.get<{ session_id: string }>(
       "SELECT session_id FROM sessions WHERE kind='codex' AND cluster=? AND agent=? AND project=?",
       this.o.cluster, this.o.agent, this.rt.project,
+    );
+    // A named session's thread is kept under its named handle: found by team and project.
+    row ??= this.rt.store.get<{ session_id: string }>(
+      "SELECT session_id FROM sessions WHERE kind='codex' AND cluster=? AND project=? ORDER BY updated_at DESC LIMIT 1",
+      this.o.cluster, this.rt.project,
     );
     if (row) {
       try {
@@ -298,8 +303,10 @@ export class CodexWaker implements Waker {
 
   private bind(id: string): void {
     this.threadId = id;
-    this.rt.sessionId = id;
-    this.rt.store.setRuntimeSession(this.rt.instance, id);
+    this.rt.bindSession(id);
+    // The thread had a name: this process now speaks under that handle.
+    const now = this.rt.members.get(this.o.cluster);
+    if (now && now.agent !== this.o.agent) this.mapTo(now.cluster, now.agent);
   }
 
   async readAuth(): Promise<void> {

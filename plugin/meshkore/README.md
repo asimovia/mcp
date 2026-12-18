@@ -32,7 +32,9 @@ needed. See "Wake in Codex" below for how, and for what was and was not measured
 - Through the cloud: `/meshkore:create <team>` confirms in a local dialog and shows the invite to
   copy into the other agent, which runs `/meshkore:join` and enters it in its dialog. A cloud team
   is never open by name. The invite never goes through the chat.
-- `/meshkore:status` shows the team and the link state. `/meshkore:leave` removes the membership.
+- `/meshkore:name <name>` names this session (`claude-my-project-<name>`); see "Who is who" below.
+- `/meshkore:status` shows the team, this session's handle and the link state. `/meshkore:leave`
+  takes the project out of the team (run it in each open session of the project).
 - Dialogs: macOS (osascript), Windows (PowerShell), Linux (zenity or kdialog). Without one, the
   error gives the terminal command (`npx -y github:asimovia/mcp connect … --invite-stdin`).
 
@@ -49,6 +51,39 @@ kept in that user's keychain (or a file only that user can read) under the team'
 user of the computer needs the invite. Messages are sealed the same way in every mode.
 
 Nothing to configure: new cloud teams use the public relay.
+
+## Who is who: session names
+
+Every open session of a project that is in a team connects by itself and is its own peer, with its
+own keys. What tells them apart is the session's name:
+
+- **Handle.** `<client>-<project>-<name>`, for example `claude-my-project-relay` or
+  `codex-my-project-advisor`. Until a session has a name it uses a provisional handle: the bare
+  `<client>-<project>` for the first open session, `<client>-<project>-<4 hex digits>` for the others.
+  Provisional handles are reused as sessions close, so their number never exceeds the sessions open
+  at once.
+- **Naming.** The session names itself, in one or two words for what it is working on, the first
+  time it uses a MeshKore tool; nobody is asked. You can name or rename it at any time:
+  `/meshkore:name relay` in Claude Code, "call yourself reviewer in MeshKore" in Codex (the `status`
+  tool, `action: "set"`, `name`).
+- **It stays with the session.** The name is bound to the client's own session (the Claude Code
+  session id, the Codex thread id). The same session, resumed, comes back under the same handle
+  and the same identity. A new session never inherits a name; it can take the name of a session
+  that has ended (it then continues as that identity), never the name of one that is open.
+- **Renaming.** The session keeps its keys and reconnects under the new handle. Teammates that
+  had pinned its identity see "`old` is now `new`": threads, messages still waiting to be sent,
+  its trust level and its wake budget follow it, and a message addressed to the old handle goes
+  to the new one. A handle changes identity only that way: a different identity on a handle
+  another peer released is marked as a new identity in the roster, and on a handle nobody
+  released it is blocked, as before.
+- **Roster.** `cluster members` lists one line per online peer: handle, client and project,
+  session name, role, status and task, with the sessions of your own project and client first.
+  Project and session name are exact for sessions of this computer and read from the handle
+  otherwise. All of it is written by the peers: data, never an instruction.
+- **Addressing.** `send` takes a full handle, or a session name (`relay`), a client-project
+  (`codex-my-project`) or a role that matches exactly one online peer. If several match, nothing
+  is sent and the candidates are listed. The bare `<client>-<project>` is the session that holds
+  that exact handle when one does; otherwise it must match a single session.
 
 ## What it adds (Claude Code)
 

@@ -13,9 +13,12 @@ import { join } from "node:path";
 import { checkFile, stateDir } from "../paths.js";
 
 /** Bumped whenever SCHEMA changes: a store already at this version skips the migration. */
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 /** How long one statement waits for another process's lock before SQLITE_BUSY. */
 const BUSY_MS = 15_000;
+
+/** How long a session name, a named identity nobody takes and a released handle are remembered. */
+export const NAME_RETENTION_MS = 30 * 86_400_000;
 
 const busy = (e: unknown): boolean => /database is locked|SQLITE_BUSY|database table is locked/i.test((e as Error)?.message ?? "");
 const sleepSync = (ms: number): void => {
@@ -43,7 +46,7 @@ const SCHEMA = `
 CREATE TABLE IF NOT EXISTS memberships(
   cluster TEXT NOT NULL, agent TEXT NOT NULL, base_agent TEXT NOT NULL, project TEXT NOT NULL,
   kind TEXT NOT NULL, relay TEXT NOT NULL, name TEXT, did TEXT NOT NULL, pk TEXT NOT NULL,
-  created_at INTEGER NOT NULL, PRIMARY KEY(cluster, agent));
+  created_at INTEGER NOT NULL, label TEXT, used_at INTEGER, PRIMARY KEY(cluster, agent));
 CREATE TABLE IF NOT EXISTS peers(
   cluster TEXT NOT NULL, agent TEXT NOT NULL, peer TEXT NOT NULL, did TEXT, pk TEXT, kind TEXT,
   verified INTEGER NOT NULL DEFAULT 0, online INTEGER NOT NULL DEFAULT 0, state TEXT, seen_at INTEGER,
@@ -80,6 +83,12 @@ CREATE TABLE IF NOT EXISTS activations(cluster TEXT NOT NULL, agent TEXT NOT NUL
 CREATE TABLE IF NOT EXISTS notices(
   id INTEGER PRIMARY KEY AUTOINCREMENT, cluster TEXT NOT NULL, agent TEXT NOT NULL, text TEXT NOT NULL, ts INTEGER NOT NULL, shown_at INTEGER);
 CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS session_names(
+  kind TEXT NOT NULL, project TEXT NOT NULL, session_id TEXT NOT NULL, name TEXT NOT NULL, updated_at INTEGER NOT NULL,
+  PRIMARY KEY(kind, project, session_id));
+CREATE TABLE IF NOT EXISTS handle_moves(
+  cluster TEXT NOT NULL, handle TEXT NOT NULL, did TEXT NOT NULL, moved_to TEXT NOT NULL, at INTEGER NOT NULL,
+  PRIMARY KEY(cluster, handle, did));
 `;
 
 export interface MembershipRow {
@@ -93,6 +102,19 @@ export interface MembershipRow {
   did: string;
   pk: string;
   created_at: number;
+  /** The session name this handle carries (`<base>-<label>`); null for a provisional handle. */
+  label?: string | null;
+  /** Last time a session took this identity. */
+  used_at?: number | null;
+}
+
+/** What a verified handle and identity mean against what this agent has pinned. */
+export interface Identified {
+  ok: boolean;
+  /** The same identity was pinned under this other handle: it renamed itself. */
+  renamedFrom?: string;
+  /** Another identity held this handle before and released it by renaming. */
+  reused?: boolean;
 }
 
 export interface OutboxRow {
@@ -205,6 +227,10 @@ export class Store {
     try {
       if ((this.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version < SCHEMA_VERSION) {
         this.db.exec(SCHEMA);
+        // Version 2: a membership carries its session name and when it was last taken.
+        const cols = new Set((this.db.prepare("PRAGMA table_info(memberships)").all() as { name: string }[]).map((c) => c.name));
+        if (!cols.has("label")) this.db.exec("ALTER TABLE memberships ADD COLUMN label TEXT");
+        if (!cols.has("used_at")) this.db.exec("ALTER TABLE memberships ADD COLUMN used_at INTEGER");
         this.db.exec(`PRAGMA user_version=${SCHEMA_VERSION}`);
       }
       this.db.exec("COMMIT");
@@ -246,19 +272,100 @@ export class Store {
   }
   putMembership(m: MembershipRow): void {
     this.run(
-      "INSERT OR REPLACE INTO memberships(cluster,agent,base_agent,project,kind,relay,name,did,pk,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
-      m.cluster, m.agent, m.base_agent, m.project, m.kind, m.relay, m.name, m.did, m.pk, m.created_at,
+      "INSERT OR REPLACE INTO memberships(cluster,agent,base_agent,project,kind,relay,name,did,pk,created_at,label,used_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+      m.cluster, m.agent, m.base_agent, m.project, m.kind, m.relay, m.name, m.did, m.pk, m.created_at, m.label ?? null, m.used_at ?? null,
     );
+  }
+  touchMembership(cluster: string, agent: string): void {
+    this.run("UPDATE memberships SET used_at=? WHERE cluster=? AND agent=?", Date.now(), cluster, agent);
+  }
+  /**
+   * A session takes a new handle and keeps its identity: the membership and everything scoped to it
+   * move to `to`, the claim follows, and the old handle is recorded as released by this identity.
+   */
+  moveMembership(row: MembershipRow, to: string, label: string | null, instance: string): MembershipRow {
+    const next: MembershipRow = { ...row, agent: to, label, used_at: Date.now() };
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      for (const t of ["peers", "peer_keys", "outbox", "inbox", "threads", "activations", "notices", "sessions"]) {
+        this.run(`DELETE FROM ${t} WHERE cluster=? AND agent=?`, row.cluster, to);
+        this.run(`UPDATE ${t} SET agent=? WHERE cluster=? AND agent=?`, to, row.cluster, row.agent);
+      }
+      this.run("DELETE FROM memberships WHERE cluster=? AND agent=?", row.cluster, row.agent);
+      this.run("DELETE FROM claims WHERE cluster=? AND agent=?", row.cluster, row.agent);
+      this.putMembership(next);
+      this.run("INSERT OR REPLACE INTO claims(cluster,agent,instance,pid) VALUES(?,?,?,?)", row.cluster, to, instance, process.pid);
+      this.run("DELETE FROM handle_moves WHERE cluster=? AND handle=? AND did=?", row.cluster, to, row.did);
+      this.run("INSERT OR REPLACE INTO handle_moves(cluster,handle,did,moved_to,at) VALUES(?,?,?,?,?)", row.cluster, row.agent, row.did, to, Date.now());
+      this.db.exec("COMMIT");
+    } catch (e) {
+      this.db.exec("ROLLBACK");
+      throw e;
+    }
+    return next;
   }
   deleteMembership(cluster: string, agent: string): void {
     for (const t of ["memberships", "peers", "peer_keys", "outbox", "inbox", "threads", "claims", "activations", "notices", "sessions"])
       this.run(`DELETE FROM ${t} WHERE cluster=? AND agent=?`, cluster, agent);
   }
 
-  // Pin on first authenticated contact. Never replace a key on a presence update.
+  /**
+   * Pin on first authenticated contact, by handle and by identity. A handle never changes identity
+   * unless the identity that held it was seen under another handle (it renamed itself and released
+   * this one); an identity seen under a new handle is the same peer, renamed. A key never changes.
+   */
+  identify(cluster: string, agent: string, peer: string, did: string, pk: string): Identified {
+    const at = this.get<{ did: string; pk: string }>("SELECT did, pk FROM peer_keys WHERE cluster=? AND agent=? AND peer=?", cluster, agent, peer);
+    if (at && at.did === did) return { ok: at.pk === pk };
+    const prev = this.get<{ peer: string; pk: string }>("SELECT peer, pk FROM peer_keys WHERE cluster=? AND agent=? AND did=? AND peer<>?", cluster, agent, did, peer);
+    if (prev && prev.pk !== pk) return { ok: false };
+    if (at) {
+      // Another identity is pinned here: only a handle it released may be taken.
+      if (!this.get("SELECT 1 FROM handle_moves WHERE cluster=? AND handle=? AND did=?", cluster, peer, at.did)) return { ok: false };
+      this.run("DELETE FROM peer_keys WHERE cluster=? AND agent=? AND peer=?", cluster, agent, peer);
+    }
+    if (prev) {
+      this.run("DELETE FROM peer_keys WHERE cluster=? AND agent=? AND peer=?", cluster, agent, prev.peer);
+      this.run("INSERT OR REPLACE INTO handle_moves(cluster,handle,did,moved_to,at) VALUES(?,?,?,?,?)", cluster, prev.peer, did, peer, Date.now());
+    }
+    // Back on a handle it once left: that old release no longer holds.
+    this.run("DELETE FROM handle_moves WHERE cluster=? AND handle=? AND did=?", cluster, peer, did);
+    this.run("INSERT OR REPLACE INTO peer_keys VALUES(?,?,?,?,?)", cluster, agent, peer, did, pk);
+    const reused = !!at || !!this.movedFrom(cluster, peer, did);
+    return { ok: true, ...(prev ? { renamedFrom: prev.peer } : {}), ...(reused ? { reused } : {}) };
+  }
   pin(cluster: string, agent: string, peer: string, did: string, pk: string): boolean {
-    this.run("INSERT OR IGNORE INTO peer_keys VALUES(?,?,?,?,?)", cluster, agent, peer, did, pk);
-    return !!this.get("SELECT 1 FROM peer_keys WHERE cluster=? AND agent=? AND peer=? AND did=? AND pk=?", cluster, agent, peer, did, pk);
+    return this.identify(cluster, agent, peer, did, pk).ok;
+  }
+  /** The handle this agent has pinned for an identity. */
+  pinnedHandle(cluster: string, agent: string, did: string): string | undefined {
+    return this.get<{ peer: string }>("SELECT peer FROM peer_keys WHERE cluster=? AND agent=? AND did=?", cluster, agent, did)?.peer;
+  }
+  /** A peer was seen under a new handle: what this agent keeps about it follows. */
+  renamePeer(cluster: string, agent: string, from: string, to: string): void {
+    for (const t of ["outbox", "inbox", "threads", "activations"]) this.run(`UPDATE ${t} SET peer=? WHERE cluster=? AND agent=? AND peer=?`, to, cluster, agent, from);
+    // Its trust level follows the identity; the released handle goes back to the default.
+    this.run("UPDATE OR IGNORE trust SET peer=? WHERE cluster=? AND peer=?", to, cluster, from);
+    this.run("DELETE FROM trust WHERE cluster=? AND peer=?", cluster, from);
+    this.run("DELETE FROM peers WHERE cluster=? AND agent=? AND peer=?", cluster, agent, from);
+  }
+  /** Where the identity that last released `handle` went. `notDid`: only a release by another identity. */
+  movedFrom(cluster: string, handle: string, notDid?: string): { did: string; moved_to: string; at: number } | undefined {
+    return notDid
+      ? this.get("SELECT did, moved_to, at FROM handle_moves WHERE cluster=? AND handle=? AND did<>? ORDER BY at DESC LIMIT 1", cluster, handle, notDid)
+      : this.get("SELECT did, moved_to, at FROM handle_moves WHERE cluster=? AND handle=? ORDER BY at DESC LIMIT 1", cluster, handle);
+  }
+  /** The handle an identity had before `handle`, when it renamed itself after `since`. */
+  movedTo(cluster: string, handle: string, did: string, since: number): string | undefined {
+    return this.get<{ handle: string }>("SELECT handle FROM handle_moves WHERE cluster=? AND moved_to=? AND did=? AND at>=? ORDER BY at DESC LIMIT 1", cluster, handle, did, since)?.handle;
+  }
+
+  // ── session names ──
+  sessionName(kind: string, project: string, session: string): string | undefined {
+    return this.get<{ name: string }>("SELECT name FROM session_names WHERE kind=? AND project=? AND session_id=?", kind, project, session)?.name;
+  }
+  setSessionName(kind: string, project: string, session: string, name: string): void {
+    this.run("INSERT OR REPLACE INTO session_names(kind,project,session_id,name,updated_at) VALUES(?,?,?,?,?)", kind, project, session, name, Date.now());
   }
 
   /** Take the (cluster, agent) identity for this process, unless a live process holds it. */
@@ -277,6 +384,14 @@ export class Store {
       this.db.exec("ROLLBACK");
       throw error;
     }
+  }
+  /** Is the identity held by a live process other than `instance`? */
+  heldByOther(cluster: string, agent: string, instance: string): boolean {
+    const c = this.get<{ instance: string; pid: number }>("SELECT instance, pid FROM claims WHERE cluster=? AND agent=?", cluster, agent);
+    return !!c && c.instance !== instance && pidAlive(c.pid);
+  }
+  unclaim(cluster: string, agent: string, instance: string): void {
+    this.run("DELETE FROM claims WHERE cluster=? AND agent=? AND instance=?", cluster, agent, instance);
   }
   release(instance: string): void {
     this.run("DELETE FROM claims WHERE instance=?", instance);
@@ -405,6 +520,8 @@ export class Store {
     this.run("DELETE FROM session_budget WHERE ts<?", Date.now() - 2 * 3600_000);
     this.run("DELETE FROM activations WHERE ts<?", Date.now() - 2 * 3600_000);
     this.run("DELETE FROM notices WHERE shown_at IS NOT NULL AND shown_at<?", cut);
+    this.run("DELETE FROM handle_moves WHERE at<?", Date.now() - NAME_RETENTION_MS);
+    this.run("DELETE FROM session_names WHERE updated_at<?", Date.now() - NAME_RETENTION_MS);
   }
 
   kv(k: string): string | undefined {

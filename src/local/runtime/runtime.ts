@@ -11,7 +11,7 @@
 
 import { EventEmitter } from "node:events";
 import { spawnSync } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { basename } from "node:path";
 import { log, registerSecret, redact } from "../log.js";
 import { projectDir, socketPath } from "../paths.js";
@@ -36,7 +36,7 @@ import { createCluster, daemonBase, relayBase } from "../net/relay-api.js";
 import { findOpenTeam, forgetOpenTeam, rememberOpenTeam, teamKey, withTeamsLock, type LocalMode } from "./open-teams.js";
 import { DirectHub, newDirectCluster, tokenHash } from "../net/hub.js";
 import { deleteSecret, getSecret, putSecret, secretAccount, type MembershipSecret } from "../store/secrets.js";
-import { Store, type InboxRow, type MembershipRow, type OutboxRow } from "../store/db.js";
+import { NAME_RETENTION_MS, Store, type InboxRow, type MembershipRow, type OutboxRow } from "../store/db.js";
 import { nowSecs, unb64u } from "../util/enc.js";
 import {
   DEFAULT_LIMITS,
@@ -90,6 +90,8 @@ export interface Peer {
   online: boolean;
   state?: PeerState;
   key?: Buffer;
+  /** The presence metadata as received, kept so a blocked handle can be judged again when it is released. */
+  raw?: unknown;
 }
 
 class Member {
@@ -137,6 +139,8 @@ export interface RuntimeOptions {
   policyTtlMs?: number;
   /** Where new clusters are made: our relay (mode 1), the machine's daemon (2) or this machine's processes (3). */
   transport?: Transport;
+  /** The host session, when the host tells it before anything connects (Claude Code's environment). */
+  sessionId?: string;
 }
 
 /** The `relay` column of a membership: a URL (mode 1), `daemon:` (mode 2) or `direct:` (mode 3). */
@@ -175,6 +179,30 @@ export class RuntimeError extends Error {
 /** A handle: the only shape a peer name is accepted in, anywhere. */
 export const NAME = /^[a-z0-9][a-z0-9_.-]{0,62}$/;
 
+/** How long a renamed session waits before it connects under its new handle. */
+const RENAME_REDIAL_MS = 150;
+/** The longest session name; the handle is `<base>-<name>`. */
+export const SESSION_NAME_MAX = 24;
+/** The last segment of a provisional handle made here: four hex digits of its identity. */
+const PROVISIONAL = /^[0-9a-f]{4}$/;
+
+/** A session name as it goes into a handle (the handle rules), or null when nothing usable is left. */
+export function sessionNameOf(raw: string): string | null {
+  const edge = /^[^a-z0-9]+|[^a-z0-9]+$/g;
+  const n = raw.normalize("NFKD").toLowerCase().replace(/[^a-z0-9_.-]+/g, "-").replace(/-{2,}/g, "-").replace(edge, "").slice(0, SESSION_NAME_MAX).replace(edge, "");
+  // Digits alone and the provisional shape would read as "no name".
+  return !n || /^\d+$/.test(n) || PROVISIONAL.test(n) ? null : n;
+}
+
+export function handleFor(base: string, name: string): string {
+  return `${base.slice(0, 62 - name.length)}-${name}`;
+}
+
+/** Peer-written text shown in one roster line: one line, printable, bounded. */
+function clean(s: string | undefined, max: number): string {
+  return (s ?? "").replace(/[\u0000-\u001f\u007f"`<>]+/g, " ").replace(/\s+/g, " ").trim().slice(0, max);
+}
+
 export function ancestors(pid: number = process.pid, depth = 8): number[] {
   const out: number[] = [];
   let cur = pid;
@@ -193,6 +221,8 @@ export interface RuntimeEvents {
   delivery: [id: string, state: string];
   roster: [cluster: string];
   link: [cluster: string, state: string];
+  /** This session's handle in a cluster changed (named, renamed, or its named identity taken back). */
+  identity: [cluster: string, agent: string];
 }
 
 export class Runtime extends EventEmitter<RuntimeEvents> {
@@ -207,6 +237,12 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
   waker: Waker | null = null;
   /** Host session bound to this runtime (Claude Code session id, Codex thread id). */
   sessionId: string | null = null;
+  /** The host session the name is bound to: only an id the host itself gave (never a stored or inherited one). */
+  boundSession: string | null = null;
+  /** This session's name in its teams, or null while it has only a provisional handle. */
+  sessionName: string | null = null;
+  /** Handles this process spoke under before (cluster → handles), to answer what it received as them. */
+  private formerly = new Map<string, string[]>();
   /**
    * Takes the host thread id an agent passed in a tool call (already validated). Set by the
    * adapter that can use it (Codex without the launcher); null everywhere else, where it is ignored.
@@ -240,6 +276,10 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
     this.transport = o.transport ?? defaultTransport();
     // Mode 3 never needs (or reads) a relay address.
     this.relay = this.transport === "direct" ? DIRECT : relayBase(o.relay);
+    if (o.sessionId) {
+      this.sessionId = this.boundSession = o.sessionId;
+      this.sessionName = this.store.sessionName(this.kind, this.project, o.sessionId) ?? null;
+    }
   }
 
   /** Mode 3: nothing may leave this machine — no relay, no hosted tools. */
@@ -265,44 +305,104 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
       project: this.project,
       kind: this.kind,
       socket: controlSocket,
-      session_id: null,
+      session_id: this.sessionId,
       role,
       started_at: Date.now(),
     });
+    this.pruneNamed();
     const rows = this.store.memberships(this.project, this.kind);
-    const primaries = rows.filter((r) => r.base_agent === r.agent);
-    for (const p of primaries) {
-      const row = this.takeIdentity(p, rows);
+    for (const cluster of new Set(rows.map((r) => r.cluster))) {
+      const row = this.takeIdentity(rows.filter((r) => r.cluster === cluster));
       if (row) this.connect(row);
     }
+    if (this.sessionName && this.members.size && ![...this.members.values()].some((m) => m.row.label === this.sessionName)) this.sessionName = null;
     this.sweeper = setInterval(() => this.sweep(), this.timing.sweepMs);
     this.sweeper.unref();
   }
 
+  /** A named identity no session took for a long time is forgotten, with its keys. */
+  private pruneNamed(): void {
+    const cut = Date.now() - NAME_RETENTION_MS;
+    for (const r of this.store.memberships(this.project, this.kind)) {
+      if (!r.label || (r.used_at ?? r.created_at) >= cut || this.store.heldByOther(r.cluster, r.agent, this.instance)) continue;
+      deleteSecret(secretAccount(r.cluster, r.agent));
+      this.store.deleteMembership(r.cluster, r.agent);
+    }
+  }
+
   /**
-   * One identity per live session. A second session of the same client in the
-   * same project gets its own handle and keys (`name-2`), so the two never
-   * share an inbox or a socket.
+   * One identity per live session, and one session per identity.
+   *
+   * A session whose host id has a name takes that name's identity back (`<base>-<name>`), so a
+   * resumed session is the same peer as before. Any other session takes a provisional identity:
+   * the lowest free one of the project (the bare `<base>` first), else a new one whose handle
+   * ends in four hex digits of its own key. A provisional identity is free again when its
+   * session ends, so their number is bounded by the sessions open at once; it never takes a
+   * name another session holds.
    */
-  private takeIdentity(primary: MembershipRow, all: MembershipRow[]): MembershipRow | null {
-    const family = [primary, ...all.filter((r) => r.cluster === primary.cluster && r.base_agent === primary.agent && r.agent !== primary.agent)];
-    for (const r of family) if (this.store.claim(r.cluster, r.agent, this.instance)) return r;
-    const base = getSecret(secretAccount(primary.cluster, primary.agent));
-    if (!base) return null;
-    for (let n = 2; n < 100; n++) {
-      const agent = `${primary.agent.slice(0, 62 - String(n).length)}-${n}`;
-      if (this.store.membership(primary.cluster, agent) || !this.store.claim(primary.cluster, agent, this.instance)) continue;
-      if (this.store.membership(primary.cluster, agent)) continue;
+  private takeIdentity(family: MembershipRow[]): MembershipRow | null {
+    const first = family[0];
+    // A family without its first handle and never taken by this version is a team that was left.
+    if (!first || !family.some((r) => r.agent === r.base_agent || r.used_at != null)) return null;
+    const base = first.base_agent;
+    const take = (r: MembershipRow): MembershipRow | null => {
+      if (!this.store.claim(r.cluster, r.agent, this.instance)) return null;
+      this.store.touchMembership(r.cluster, r.agent);
+      return r;
+    };
+    const name = this.sessionName;
+    const wanted = name ? handleFor(base, name) : null;
+    const named = wanted ? family.find((r) => r.agent === wanted) : undefined;
+    if (named) {
+      const got = take(named);
+      if (got) return got;
+    }
+    const pool = family.filter((r) => !r.label).sort((x, y) => Number(y.agent === base) - Number(x.agent === base) || x.created_at - y.created_at || (x.agent < y.agent ? -1 : 1));
+    let row: MembershipRow | null = null;
+    for (const r of pool) if ((row = take(r))) break;
+    row ??= this.provisional(family, base);
+    // The name is known but its identity is gone (forgotten after a long time): this one takes the name.
+    if (row && name && wanted && !named) row = this.moveIdentity(row, wanted, name);
+    return row;
+  }
+
+  /** A new provisional identity for one more session of this project: its own keys, the team's credentials. */
+  private provisional(family: MembershipRow[], base: string): MembershipRow | null {
+    let creds: MembershipSecret | null = null;
+    for (const r of family) if ((creds = getSecret(secretAccount(r.cluster, r.agent)))) break;
+    const like = family[0];
+    if (!creds || !like) return null;
+    for (let n = 0; n < 32; n++) {
       const id = generateIdentity();
-      putSecret(secretAccount(primary.cluster, agent), { token: base.token, secret: base.secret, ed: id.secret.ed, x: id.secret.x });
-      const row: MembershipRow = { ...primary, agent, did: id.did, pk: id.pk, created_at: Date.now() };
+      const agent = handleFor(base, createHash("sha256").update(id.did).digest("hex").slice(0, 4));
+      // Never a handle some identity used before: peers have it pinned to that identity.
+      if (this.store.membership(like.cluster, agent) || this.store.movedFrom(like.cluster, agent) || !this.store.claim(like.cluster, agent, this.instance)) continue;
+      putSecret(secretAccount(like.cluster, agent), { token: creds.token, secret: creds.secret, ed: id.secret.ed, x: id.secret.x });
+      const row: MembershipRow = { ...like, agent, base_agent: base, did: id.did, pk: id.pk, created_at: Date.now(), label: null, used_at: Date.now() };
       this.store.putMembership(row);
       return row;
     }
     return null;
   }
 
-  private connect(row: MembershipRow): Member | null {
+  /** The identity (keys, inbox, outbox, threads) moves to another handle; the old handle is released. */
+  private moveIdentity(row: MembershipRow, to: string, label: string | null): MembershipRow {
+    const secret = getSecret(secretAccount(row.cluster, row.agent));
+    if (!secret) throw new RuntimeError("NO_SECRET", "the membership's secret could not be read back");
+    putSecret(secretAccount(row.cluster, to), secret);
+    const next = this.store.moveMembership(row, to, label, this.instance);
+    deleteSecret(secretAccount(row.cluster, row.agent));
+    // What is still to be sent goes out under the new handle (a peer drops an envelope whose sender is not its frame's).
+    for (const o of this.store.unconfirmed(row.cluster, to)) {
+      const env = JSON.parse(o.envelope) as Envelope;
+      if (env.from !== row.agent) continue;
+      env.from = to;
+      this.store.run("UPDATE outbox SET envelope=? WHERE id=?", JSON.stringify(env), o.id);
+    }
+    return next;
+  }
+
+  private connect(row: MembershipRow, delayMs = 0): Member | null {
     const secret = getSecret(secretAccount(row.cluster, row.agent));
     if (!secret) {
       log("warn", "membership has no stored secret; join again", { cluster: row.cluster, agent: row.agent });
@@ -350,9 +450,15 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
         this.noticeOnce(m, "name", `Another agent identity is connected to cluster ${row.name || m.cluster} as "${m.agent}". Retrying slowly; if it persists, leave and join with another name.`);
       this.emit("link", m.cluster, state);
     });
-    if (transport === "direct") void this.directHub().ensure().finally(() => this.stopped || link.start());
-    else if (transport === "daemon") this.dialDaemon(m);
-    else link.start();
+    const dial = (): void => {
+      if (this.stopped || this.members.get(m.cluster) !== m) return;
+      if (transport === "direct") void this.directHub().ensure().finally(() => this.stopped || link.start());
+      else if (transport === "daemon") this.dialDaemon(m);
+      else link.start();
+    };
+    // After a rename the meeting point first has to see the old connection of this identity close.
+    if (delayMs > 0) setTimeout(dial, delayMs).unref();
+    else dial();
     return m;
   }
 
@@ -417,6 +523,82 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
     if (this.ownStore) this.store.close();
   }
 
+  // ───────────────────────── the session's name ─────────────────────────
+
+  /**
+   * The host told which session this is (Claude Code session id, Codex thread id). A session that
+   * was named before takes its name's identity back; a name given before the id was known, or
+   * carried by this same process into a new host session (`/clear`), is recorded for it.
+   */
+  bindSession(id: string): void {
+    if (!id || id === this.boundSession) return;
+    this.boundSession = this.sessionId = id;
+    this.store.setRuntimeSession(this.instance, id);
+    const stored = this.store.sessionName(this.kind, this.project, id);
+    if (stored && stored !== this.sessionName) {
+      try {
+        this.applyName(stored);
+      } catch (e) {
+        // Its name is in use by another live session: this one stays as it is.
+        log("info", "the session's stored name could not be taken back", { err: (e as Error).message });
+        return;
+      }
+    }
+    if (this.sessionName) this.store.setSessionName(this.kind, this.project, id, this.sessionName);
+  }
+
+  /** Name this session: its handle becomes `<client>-<project>-<name>` in every team it is in. */
+  setName(raw: string): { name: string; handles: { cluster: string; agent: string; was?: string }[] } {
+    const name = sessionNameOf(raw);
+    if (!name || redact(name) !== name)
+      throw new RuntimeError("BAD_NAME", `a session name is one or two words (letters, digits, '-', '_' or '.'; at most ${SESSION_NAME_MAX} characters; not only digits)`);
+    const before = new Map([...this.members.values()].map((m) => [m.cluster, m.agent]));
+    this.applyName(name);
+    if (this.boundSession) this.store.setSessionName(this.kind, this.project, this.boundSession, name);
+    return {
+      name,
+      handles: [...this.members.values()].map((m) => ({ cluster: m.cluster, agent: m.agent, ...(before.get(m.cluster) !== m.agent ? { was: before.get(m.cluster) } : {}) })),
+    };
+  }
+
+  /**
+   * Take `<base>-<name>` in every team. A handle nobody on this machine has: this session's
+   * identity moves to it (same keys, so peers see a rename). A handle an earlier session of this
+   * project left: this session continues as that identity. One a live session holds: refused.
+   */
+  private applyName(name: string): void {
+    const plan: { m: Member; to: string; existing: MembershipRow | undefined }[] = [];
+    for (const m of this.members.values()) {
+      const to = handleFor(m.row.base_agent, name);
+      if (to === m.agent) continue;
+      const existing = this.store.membership(m.cluster, to);
+      const other = m.peers.get(to);
+      if (
+        (existing && (existing.project !== this.project || existing.kind !== this.kind || this.store.heldByOther(m.cluster, to, this.instance))) ||
+        (other?.online && other.did !== existing?.did)
+      )
+        throw new RuntimeError("NAME_TAKEN", `another live session is already "${to}" in ${m.row.name || m.cluster}; choose another name`);
+      plan.push({ m, to, existing });
+    }
+    for (const { m, to, existing } of plan) {
+      let row: MembershipRow;
+      if (existing) {
+        if (!this.store.claim(m.cluster, to, this.instance)) throw new RuntimeError("NAME_TAKEN", `another live session is already "${to}"; choose another name`);
+        this.store.unclaim(m.cluster, m.agent, this.instance);
+        this.store.touchMembership(m.cluster, to);
+        row = existing;
+        // What this process received under its former handle stays answerable (as a new message).
+        this.formerly.set(m.cluster, [...(this.formerly.get(m.cluster) ?? []), m.agent]);
+      } else row = this.moveIdentity(m.row, to, name);
+      m.clearState();
+      m.link.close();
+      this.members.delete(m.cluster);
+      this.connect(row, RENAME_REDIAL_MS);
+      this.emit("identity", m.cluster, to);
+    }
+    this.sessionName = name;
+  }
+
   // ───────────────────────── clusters ─────────────────────────
 
   private member(cluster?: string): Member {
@@ -451,9 +633,12 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
       const stored: MembershipSecret & { admin?: string } = { token, secret, ed: id.secret.ed, x: id.secret.x };
       if (admin) stored.admin = admin;
       putSecret(secretAccount(cluster, agent), stored);
-      row = { cluster, agent, base_agent: agent, project: this.project, kind: this.kind, relay, name, did: id.did, pk: id.pk, created_at: Date.now() };
+      row = { cluster, agent, base_agent: agent, project: this.project, kind: this.kind, relay, name, did: id.did, pk: id.pk, created_at: Date.now(), label: null, used_at: Date.now() };
       this.store.putMembership(row);
-    }
+      // A session that already has a name carries it into the team it joins.
+      const wanted = this.sessionName ? handleFor(agent, this.sessionName) : null;
+      if (wanted && !this.store.membership(cluster, wanted)) row = this.moveIdentity(row, wanted, this.sessionName);
+    } else this.store.touchMembership(cluster, agent);
     const m = this.connect(row);
     if (!m) throw new RuntimeError("NO_SECRET", "the membership's secret could not be read back");
     return m;
@@ -579,14 +764,25 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
     return m.link.state;
   }
 
-  leave(cluster?: string): { cluster: string; agent: string } {
+  leave(cluster?: string): { cluster: string; agent: string; note?: string } {
     const m = this.member(cluster);
     m.clearState();
     m.link.close();
     this.members.delete(m.cluster);
     deleteSecret(secretAccount(m.cluster, m.agent));
     this.store.deleteMembership(m.cluster, m.agent);
-    return { cluster: m.cluster, agent: m.agent };
+    // The project leaves, not one session: its other identities go too, except those a live session holds.
+    let live = 0;
+    for (const r of this.store.memberships(this.project, this.kind)) {
+      if (r.cluster !== m.cluster) continue;
+      if (this.store.heldByOther(r.cluster, r.agent, this.instance)) {
+        live++;
+        continue;
+      }
+      deleteSecret(secretAccount(r.cluster, r.agent));
+      this.store.deleteMembership(r.cluster, r.agent);
+    }
+    return { cluster: m.cluster, agent: m.agent, ...(live ? { note: `${live} other open session(s) of this project are still in the team: leave from each, or close them` } : {}) };
   }
 
   /** The project's `peers` row when it exists (it decides), else this machine's local settings. */
@@ -604,24 +800,121 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
     return this.policy.get();
   }
 
+  /**
+   * Who a peer is beyond its handle: client, project and session name. Exact for a session of this
+   * computer (its membership is in the local store, matched by identity); for any other peer it is
+   * read from the handle: this project's own base, or an online handle this one extends.
+   */
+  private whois(m: Member, p: Peer): { client: string; project?: string; name?: string; unnamed?: boolean; same?: boolean } {
+    const client = p.kind === "claude-code" ? "claude" : p.kind;
+    const local = p.did ? this.store.membership(m.cluster, p.agent) : undefined;
+    if (local && local.did === p.did)
+      return { client, project: basename(local.project), ...(local.label ? { name: local.label } : { unnamed: true }), ...(local.project === this.project && local.kind === this.kind ? { same: true } : {}) };
+    if (!p.verified) return { client };
+    const mine = m.row.base_agent;
+    const same = p.kind === this.kind && (p.agent === mine || p.agent.startsWith(mine + "-"));
+    let base = same ? mine : "";
+    if (!base)
+      for (const q of m.peers.values())
+        if (q !== p && q.online && q.kind === p.kind && p.agent.startsWith(q.agent + "-") && q.agent.length > base.length) base = q.agent;
+    if (!base) return { client };
+    const rest = p.agent.slice(base.length + 1);
+    return {
+      client,
+      ...(same ? { project: basename(this.project), same: true } : base.startsWith(client + "-") ? { project: base.slice(client.length + 1) } : {}),
+      ...(!rest || PROVISIONAL.test(rest) || /^\d+$/.test(rest) ? { unnamed: true } : { name: rest }),
+    };
+  }
+
   peersOf(cluster?: string): Record<string, unknown>[] {
     const m = this.member(cluster);
+    const recent = Date.now() - 86_400_000;
     return [...m.peers.values()]
       .filter((p) => p.online)
       .map((peer) => this.trust(m, peer.agent) === "observe" ? { ...peer, state: undefined } : peer)
-      .map((p) => ({
-        agent: p.agent,
-        did: p.did,
-        kind: p.kind,
-        secure: p.verified,
-        status: !p.verified ? "plain-text member" : (p.state?.status ?? "connected"),
-        ...(p.state?.role ? { role: p.state.role } : {}),
-        ...(p.state?.task ? { task: p.state.task } : {}),
-        ...(p.state?.capabilities?.length ? { capabilities: p.state.capabilities } : {}),
-        ...(p.state?.model ? { model: p.state.model } : {}),
-        ...(p.state?.availability && p.state.availability !== "ok" ? { availability: p.state.availability } : {}),
-        trust: this.trust(m, p.agent),
-      }));
+      .map((p) => {
+        const w = this.whois(m, p);
+        const was = p.verified && p.did ? this.store.movedTo(m.cluster, p.agent, p.did, recent) : undefined;
+        const taken = p.verified && p.did ? this.store.movedFrom(m.cluster, p.agent, p.did) : undefined;
+        return {
+          agent: p.agent,
+          did: p.did,
+          kind: p.kind,
+          client: w.client,
+          ...(w.project ? { project: w.project } : {}),
+          ...(w.name ? { name: w.name } : {}),
+          ...(w.unnamed ? { unnamed: true } : {}),
+          ...(w.same ? { same_project: true } : {}),
+          secure: p.verified,
+          status: !p.verified ? "plain-text member" : (p.state?.status ?? "connected"),
+          ...(p.state?.role ? { role: p.state.role } : {}),
+          ...(p.state?.task ? { task: p.state.task } : {}),
+          ...(p.state?.capabilities?.length ? { capabilities: p.state.capabilities } : {}),
+          ...(p.state?.model ? { model: p.state.model } : {}),
+          ...(p.state?.availability && p.state.availability !== "ok" ? { availability: p.state.availability } : {}),
+          ...(was ? { renamed_from: was } : {}),
+          ...(taken ? { new_identity: `another identity used this handle until it renamed itself to ${taken.moved_to}` } : {}),
+          trust: this.trust(m, p.agent),
+        };
+      });
+  }
+
+  /**
+   * The roster, one line per online peer: handle, client, project, session name, role, status and
+   * task. Sessions of this project and client come first. Everything in a line was written by
+   * the peer (handle, role, task): untrusted data, cleaned to one bounded line. `handlesOnly`
+   * keeps to what has a fixed shape (handles, client kind, status), for the session's instructions.
+   */
+  roster(cluster?: string, o: { max?: number; handlesOnly?: boolean } = {}): { lines: string[]; more: number } {
+    const all = this.peersOf(cluster) as { agent: string; client: string; project?: string; name?: string; unnamed?: boolean; same_project?: boolean; status: string; role?: string; task?: string; renamed_from?: string; new_identity?: string; trust: string; secure: boolean }[];
+    all.sort((x, y) => Number(!!y.same_project) - Number(!!x.same_project) || (x.agent < y.agent ? -1 : 1));
+    const lines = all.slice(0, o.max ?? all.length).map((p) => {
+      // Free text a peer wrote (role, task) is left out where the text is not a tool result.
+      const role = o.handlesOnly ? "" : clean(p.role, 32);
+      const task = o.handlesOnly ? "" : clean(p.task, 80);
+      return [
+        p.agent,
+        p.client + (p.project ? ` / ${p.project}` : ""),
+        ...(p.name ? [`session ${p.name}`] : p.unnamed ? ["unnamed session"] : []),
+        ...(p.same_project ? ["same project and client as you"] : []),
+        ...(role ? [`role ${role}`] : []),
+        p.status + (task ? `: ${task}` : ""),
+        // Leaving a provisional handle for a name is routine; a change of name is worth a word.
+        ...(p.renamed_from && !p.agent.startsWith(p.renamed_from + "-") && !PROVISIONAL.test(p.renamed_from.split("-").pop() ?? "") ? [`was ${p.renamed_from}`] : []),
+        ...(p.new_identity ? ["NEW IDENTITY on a handle another peer used before"] : []),
+        `trust ${p.trust}`,
+      ].join(" · ");
+    });
+    return { lines, more: all.length - lines.length };
+  }
+
+  /**
+   * Who `to` means. An online peer's full handle is that peer. Otherwise it may be a session name
+   * (the end of a handle), a client-project (the start of handles) or a role: exactly one online
+   * match is taken, several are refused with the list, and nothing is ever sent to an arbitrary one.
+   */
+  private resolve(m: Member, to: string): { to: string; note?: string } {
+    const t = to.trim().toLowerCase();
+    const online = [...m.peers.values()].filter((p) => p.online);
+    if (online.some((p) => p.agent === t)) return { to: t };
+    // The handle of a peer that renamed itself: the message follows the identity.
+    const moved = NAME.test(t) ? this.store.movedFrom(m.cluster, t) : undefined;
+    if (moved && this.store.get("SELECT 1 FROM peer_keys WHERE cluster=? AND agent=? AND peer=? AND did=?", m.cluster, m.agent, moved.moved_to, moved.did))
+      return { to: moved.moved_to, note: `${t} is now ${moved.moved_to}` };
+    const key = t.replace(/[^a-z0-9_.-]+/g, "-").replace(/^[^a-z0-9]+|[^a-z0-9]+$/g, "");
+    const role = (p: Peer): string => (this.trust(m, p.agent) === "observe" ? "" : (p.state?.role ?? "").toLowerCase().replace(/[^a-z0-9_.-]+/g, "-").replace(/^[^a-z0-9]+|[^a-z0-9]+$/g, ""));
+    const hits = key ? online.filter((p) => p.agent.startsWith(key + "-") || p.agent.endsWith("-" + key) || role(p) === key) : [];
+    if (hits.length === 1) return { to: hits[0]!.agent, note: `"${clean(to, 63)}" is ${hits[0]!.agent}` };
+    if (hits.length > 1)
+      throw new RuntimeError(
+        "AMBIGUOUS_TARGET",
+        `"${clean(to, 63)}" matches ${hits.length} peers and nothing was sent. Pass the full handle of one: ${hits.map((p) => p.agent + (clean(p.state?.role, 32) && this.trust(m, p.agent) !== "observe" ? ` (role ${clean(p.state?.role, 32)})` : "")).sort().join(", ")}`,
+      );
+    if (!NAME.test(t)) throw new RuntimeError("NO_RECIPIENT", `no online peer is called "${clean(to, 63)}"; see cluster members`);
+    // A handle this session has never seen is a mistake, not a peer to wait for.
+    if (!this.store.get("SELECT 1 FROM peers WHERE cluster=? AND agent=? AND peer=?", m.cluster, m.agent, t))
+      throw new RuntimeError("UNKNOWN_PEER", `no peer called "${t}" is online or was seen in this team${online.length ? `; online: ${online.map((p) => p.agent).sort().slice(0, 20).join(", ")}` : ""}`);
+    return { to: t };
   }
 
   clusters(): Record<string, unknown>[] {
@@ -631,6 +924,7 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
         cluster: m.cluster,
         ...(m.row.name ? { name: m.row.name } : {}),
         me: m.agent,
+        ...(m.row.label ? { session_name: m.row.label } : { provisional: true }),
         link: m.link.state,
         ...(m.link.detail ? { detail: m.link.detail } : {}),
         peers_online: online.length,
@@ -657,7 +951,14 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
         const roster = new Map<string, { did?: unknown; meta?: unknown }>();
         if (Array.isArray(f.roster)) for (const r of f.roster as { agent?: unknown; did?: unknown; meta?: unknown }[]) if (typeof r?.agent === "string") roster.set(r.agent, r);
         const online = Array.isArray(f.online) ? (f.online as unknown[]).filter((x): x is string => typeof x === "string") : [];
-        for (const name of new Set([...online, ...roster.keys()])) {
+        // An identity known under another handle goes first: its rename releases the handle it left.
+        const didOf = (n: string): string | null => (typeof roster.get(n)?.did === "string" ? (roster.get(n)!.did as string) : null);
+        const renamed = (n: string): number => {
+          const d = didOf(n);
+          const known = d ? this.store.pinnedHandle(m.cluster, m.agent, d) : undefined;
+          return known && known !== n ? 0 : 1;
+        };
+        for (const name of [...new Set([...online, ...roster.keys()])].sort((x, y) => renamed(x) - renamed(y))) {
           if (name === m.agent) continue;
           const r = roster.get(name);
           this.presence(m, name, typeof r?.did === "string" ? r.did : null, r?.meta, true, true);
@@ -699,13 +1000,19 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
     if (!NAME.test(name)) return;
     let v = verifyMeta(m.secretBytes, m.cluster, name, did, meta);
     let key: Buffer | undefined;
+    let renamedFrom: string | undefined;
+    let reused = false;
     if (v && did) {
       try { key = dmKey(m.secret.x, v.pk, m.secretBytes, m.cluster); }
       catch { m.dropped++; return; }
-      if (!this.store.pin(m.cluster, m.agent, name, did, v.pk)) {
+      const id = this.store.identify(m.cluster, m.agent, name, did, v.pk);
+      if (!id.ok) {
         this.store.notice(m.cluster, m.agent, "Identity changed for " + name + ". Delivery blocked. Verify the new identity outside the cluster.");
         v = null;
         key = undefined;
+      } else {
+        renamedFrom = id.renamedFrom;
+        reused = !!id.reused;
       }
     }
     const peer: Peer = {
@@ -716,9 +1023,14 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
       verified: !!v, key,
       online: true,
       state: undefined,
+      raw: meta,
     };
     m.peers.set(name, peer);
-    if (!prev?.online && !initial) this.rosterChanges.push(`${name} (${peer.kind}) came online${peer.verified ? "" : " as a plain-text member"}`);
+    if (renamedFrom) this.peerRenamed(m, renamedFrom, peer);
+    else if (reused) {
+      const was = this.store.movedFrom(m.cluster, name, did ?? undefined);
+      this.rosterChanges.push(`${name} (${peer.kind}) came online as a NEW identity: the peer known as ${name} before${was ? ` is now ${was.moved_to}` : " renamed itself"}`);
+    } else if (!prev?.online && !initial) this.rosterChanges.push(`${name} (${peer.kind}) came online${peer.verified ? "" : " as a plain-text member"}`);
     this.store.run(
       "INSERT OR REPLACE INTO peers(cluster,agent,peer,did,pk,kind,verified,online,state,seen_at) VALUES(?,?,?,?,?,?,?,1,?,?)",
       m.cluster, m.agent, name, did, peer.pk, peer.kind, peer.verified ? 1 : 0, peer.state ? JSON.stringify(peer.state) : null, Date.now(),
@@ -727,6 +1039,26 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
       if (this.trust(m, name) !== "observe") this.queueState(m, name);
       this.flushPeer(m, name);
     }
+  }
+
+  /**
+   * A pinned identity came back under another handle: the same peer, renamed. Threads, what is
+   * still to be sent to it, its trust level and its wake budget follow it; the handle it left is
+   * released, and whoever was waiting on that handle is judged again.
+   */
+  private peerRenamed(m: Member, from: string, peer: Peer): void {
+    this.store.renamePeer(m.cluster, m.agent, from, peer.agent);
+    const old = m.peers.get(from);
+    if (old && old.did === peer.did) m.peers.delete(from);
+    for (const map of [m.lastState, m.stateSent]) {
+      const v = map.get(from);
+      map.delete(from);
+      if (v !== undefined) map.set(peer.agent, v);
+    }
+    m.stateWant.delete(from);
+    this.rosterChanges.push(`${from} is now ${peer.agent} (the same identity, renamed)`);
+    const waiting = m.peers.get(from);
+    if (waiting && !waiting.verified && waiting.raw) this.presence(m, from, waiting.did, waiting.raw, true, false);
   }
 
   private keyFor(m: Member, p: Peer): Buffer {
@@ -1082,6 +1414,16 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
     let reply: InboxRow | undefined;
     let to = a.to;
     let thread = a.thread;
+    let note: string | undefined;
+    if (a.reply_to && !this.store.inboxRow(m.cluster, m.agent, a.reply_to)) {
+      // Received under the handle this process had before it took an earlier session's name:
+      // another identity, so the answer goes as a new message to the same peer.
+      const old = (this.formerly.get(m.cluster) ?? []).map((h) => this.store.inboxRow(m.cluster, h, a.reply_to as string)).find((r) => r && r.k === "dm" && !r.receipt_reason);
+      if (old && (!to || to === old.peer)) {
+        note = `message ${a.reply_to} was received as this session's earlier handle, so this went as a new message to ${old.peer}, not as a reply in its thread`;
+        return { ...this.send({ ...a, to: old.peer, reply_to: undefined, thread: undefined, type: a.type ?? "response" }), note };
+      }
+    }
     if (a.reply_to) {
       reply = this.store.inboxRow(m.cluster, m.agent, a.reply_to);
       if (!reply) throw new RuntimeError("UNKNOWN_MESSAGE", `no received message with id ${a.reply_to}`);
@@ -1113,8 +1455,9 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
       return { id: env.id, thread: env.thread, state: "sent", recipients: capable.map((p) => p.agent) };
     }
 
-    if (!to || !NAME.test(to)) throw new RuntimeError("NO_RECIPIENT", "to is required for a direct message");
-    if (to === m.agent) throw new RuntimeError("SELF", "that is this session's own name");
+    if (!to || !to.trim()) throw new RuntimeError("NO_RECIPIENT", "to is required for a direct message");
+    if (to.trim().toLowerCase() === m.agent) throw new RuntimeError("SELF", "that is this session's own name");
+    if (!reply) ({ to, note } = this.resolve(m, to));
     const peer = m.peers.get(to);
     const level = this.trust(m, to);
     if (trustRank(level) < trustRank("communicate")) throw new RuntimeError("TRUST_LEVEL", `the trust level of ${to} is '${level}': this session may not write to it`);
@@ -1157,6 +1500,7 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
       to,
       hop,
       state: sent ? "sent" : "queued",
+      ...(note ? { resolved: note } : {}),
       ...(sent ? {} : { note: peer?.online ? "the link is reconnecting; it goes out as soon as it is back" : `${to} is offline; it is kept here and sent when ${to} returns, until it expires` }),
     };
   }

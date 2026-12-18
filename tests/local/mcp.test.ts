@@ -138,9 +138,10 @@ test("setup stays outside model context and local sessions discover peers", asyn
   const secret = await A.tool("cluster", { action: "invite" });
   assert.equal(secret.isError, true);
   assert.ok(!JSON.stringify(secret).includes(invite));
-  const members = await A.tool("cluster", { action: "members" });
+  const members = await A.tool("cluster", { action: "members", detail: true });
   assert.equal(members.data.peers[0].agent, "claude-web");
   assert.ok(members.data.peers[0].secure);
+  assert.match(members.data.roster[0], /^claude-web · claude \/ web · unnamed session · /);
 });
 
 test("hook wait: an idle session is woken by exit 2 with the framed message; the waiter cannot confirm session acceptance", async () => {
@@ -206,11 +207,12 @@ test("two sessions in one project are separate identities; a message to one neve
   const c = await session(P("web"));
   await until(() => true, 10);
   const st = await c.h.tool("cluster", { action: "status" });
-  assert.equal(st.data.clusters[0].me, "claude-web-2");
+  const second = st.data.clusters[0].me as string;
+  assert.match(second, /^claude-web-[0-9a-f]{4}$/, "a second session gets a provisional handle of its own");
   B.hook("wb", "wait", { session_id: "sess-B2", cwd: P("web") });
   c.h.hook("wc", "wait", { session_id: "sess-C", cwd: P("web") });
   await sleep(2000);
-  await A.tool("send", { action: "direct", to: "claude-web-2", text: "for the second session only" });
+  await A.tool("send", { action: "direct", to: second, text: "for the second session only" });
   await until(() => !!c.h.hookResult("wc"), 15000, "second woken");
   assert.equal(c.h.hookResult("wc")!.code, 2);
   await sleep(500);
@@ -226,6 +228,44 @@ test("prompt hook: a person's prompt attaches what is pending; discovery tools r
   const s = await A.tool("search_agents", { query: "translate" });
   assert.deepEqual(s.data, { agents: [] });
   assert.equal((hostedCalls.at(-1) as Json).name, "search_agents");
+});
+
+test("a Claude Code session names itself through the tool and is the same peer when it is resumed", async () => {
+  const start = async (env: Record<string, string>): Promise<{ h: Host; text: string }> => {
+    const h = new Host(P("web"), "claude-code", env);
+    const init = await h.rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "fake-claude", version: "0" } });
+    h.notify("notifications/initialized");
+    return { h, text: init.result.instructions as string };
+  };
+  const first = await start({ CLAUDE_CODE_SESSION_ID: "sess-named" });
+  assert.match(first.text, /no name yet.*name it yourself, without asking the person/s);
+  const named = await first.h.tool("status", { action: "set", name: "WS fix" });
+  assert.equal(named.data.session_name, "ws-fix");
+  assert.equal(named.data.handles[0].agent, "claude-web-ws-fix");
+  await until(() => true, 10);
+  const roster = async (): Promise<string[]> => ((await A.tool("cluster", { action: "members" })).data.roster as string[]);
+  let lines: string[] = [];
+  await until(() => (void roster().then((l) => (lines = l)), lines.some((l) => l.startsWith("claude-web-ws-fix · claude / web · session ws-fix · "))), 8000, "the peer's roster names the session");
+  first.h.kill();
+  await sleep(600);
+  // The client's own session id, given to the server it starts: the name is there from the first moment.
+  const resumed = await start({ CLAUDE_CODE_SESSION_ID: "sess-named" });
+  assert.match(resumed.text, /you are "claude-web-ws-fix"/);
+  assert.match(resumed.text, /This session's name in its teams is "ws-fix"/);
+  resumed.h.kill();
+  await sleep(600);
+  // Without it, the session-start hook says which session this is, and the name is taken back then.
+  const late = await start({});
+  assert.doesNotMatch(late.text, /claude-web-ws-fix"/);
+  late.h.hook("cn", "context", { session_id: "sess-named", cwd: P("web"), hook_event_name: "SessionStart", source: "resume" });
+  await until(() => !!late.h.hookResult("cn"), 15000, "context hook");
+  assert.match(late.h.hookResult("cn")!.stdout, /you are "claude-web-ws-fix"/);
+  // Another session of the project never gets that name by itself.
+  const other = await start({ CLAUDE_CODE_SESSION_ID: "sess-other" });
+  assert.match(other.text, /you are "claude-web-[0-9a-f]{4}"/);
+  assert.match(other.text, /This session has no name yet/);
+  late.h.kill();
+  other.h.kill();
 });
 
 test("mode 3 with the channel: a direct cluster wakes the session by notifications/claude/channel; the waiter hook steps aside", async () => {

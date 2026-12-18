@@ -67,7 +67,7 @@ export async function hookMain(sub: string): Promise<number> {
     if (sub === "context") {
       const r = await locate(store, input, 8000);
       if (!r) return 0;
-      const { text } = await call<{ text: string }>(r.socket, "/context", {});
+      const { text } = await call<{ text: string }>(r.socket, "/context", { session_id: session });
       if (text) writeSync(1, text + "\n");
       return 0;
     }

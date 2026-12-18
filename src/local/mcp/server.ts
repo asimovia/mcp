@@ -20,7 +20,7 @@ import { CodexQueueWaker } from "../adapters/codex-queue.js";
 import { Store, type RuntimeRow } from "../store/db.js";
 import { projectDir } from "../paths.js";
 import { LOCAL_TOOLS, HOSTED_NAMES, callHosted, toolDefinitions } from "./tools.js";
-import { instructions, updatesBlock } from "./awareness.js";
+import { instructions, nameReminder, updatesBlock } from "./awareness.js";
 
 export const PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 export const LOCAL_SERVER_NAME = "meshkore";
@@ -58,6 +58,8 @@ export async function runLocalTool(rt: Runtime, name: string, args: Json): Promi
   }
   const updates = updatesBlock(rt);
   if (updates) content.push({ type: "text", text: updates });
+  const unnamed = tool && !isError ? nameReminder(rt) : "";
+  if (unnamed) content.push({ type: "text", text: unnamed });
   return isError ? { content, isError } : { content };
 }
 
@@ -86,7 +88,11 @@ class ChannelWaker implements Waker {
 export function attachControl(r: Runtime, ctl: ControlServer): void {
   ctl.on("/tool", (b) => runLocalTool(r, String(b.name ?? ""), (b.arguments as Json) ?? {}));
   ctl.on("/instructions", () => ({ text: instructions(r) }));
-  ctl.on("/context", () => ({ text: instructions(r) + "\n" + updatesBlock(r) }));
+  ctl.on("/context", (b) => {
+    // The session-start hook names its session: a resumed one takes its name back before it is described.
+    if (r.kind === "claude-code" && typeof b.session_id === "string" && b.session_id) r.bindSession(b.session_id);
+    return { text: instructions(r) + "\n" + updatesBlock(r) };
+  });
   ctl.on("/prompt", () => {
     r.personPrompt();
     return { text: updatesBlock(r) };
@@ -123,7 +129,10 @@ export async function serveStdio(o: ServeOptions = {}): Promise<void> {
   const channel = !!o.channel && kind === "claude-code";
 
   if (!launcher) {
-    rt = new Runtime({ project, kind, store });
+    // Claude Code gives its session id to the servers it starts (measured, not documented): a resumed
+    // session then connects under its own name at once. The hooks confirm it, or correct it after /clear.
+    const session = kind === "claude-code" ? process.env.CLAUDE_CODE_SESSION_ID?.trim() : undefined;
+    rt = new Runtime({ project, kind, store, ...(session && /^[\w.-]{1,128}$/.test(session) ? { sessionId: session } : {}) });
     const socket = controlSocketFor(rt.instance);
     ctl = new ControlServer(socket);
     const r = rt;
