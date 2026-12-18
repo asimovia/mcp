@@ -27,7 +27,8 @@ export function parseInvite(text: string): Invite {
   const parts = text.trim().split(".");
   if ((parts.length !== 4 && parts.length !== 5) || parts[0] !== "mk1") throw new InviteError("not an invite (expected mk1.<cluster>.<token>.<secret>)");
   const [, cluster, token, secret, mark] = parts as [string, string, string, string, string | undefined];
-  const transport: Transport | undefined = mark === undefined ? "relay" : MARK[mark];
+  // Own keys only: "constructor" or "toString" must not pass as a marker.
+  const transport: Transport | undefined = mark === undefined ? "relay" : Object.hasOwn(MARK, mark) ? MARK[mark] : undefined;
   if (!transport) throw new InviteError("unknown transport marker in the invite");
   if (text.length > 512 || !cluster.startsWith("c_") || !token.startsWith("ck_")) throw new InviteError("invalid cluster or token");
   if (!PART.test(cluster) || !PART.test(token) || !PART.test(secret)) throw new InviteError("invite has an invalid part");

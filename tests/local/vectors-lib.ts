@@ -74,6 +74,28 @@ export function buildVectors(): Record<string, unknown> {
       "JSON with keys sorted and no whitespace, over every field except sig.",
     inputs: I,
     invite: formatInvite({ cluster: I.cluster_id, token: I.join_token, secret: I.cluster_secret }),
+    invites: (() => {
+      const inv = (transport: "relay" | "daemon" | "direct") => formatInvite({ cluster: I.cluster_id, token: I.join_token, secret: I.cluster_secret, transport });
+      const base = inv("relay");
+      return {
+        description:
+          "Invite of each connection mode (collaboration.md §2). The fifth part is the transport marker: absent = cloud relay (mode 1), " +
+          "l = the machine's daemon (mode 2), d = local direct (mode 3). cluster_id, join_token and cluster_secret are those of inputs. " +
+          "A runtime parses each accept entry to the given transport and refuses every must_fail entry.",
+        accept: [
+          { invite: base, transport: "relay", mode: 1 },
+          { invite: inv("daemon"), transport: "daemon", mode: 2 },
+          { invite: inv("direct"), transport: "direct", mode: 3 },
+        ],
+        must_fail: [
+          { case: "unknown transport marker", invite: base + ".x" },
+          { case: "empty transport marker", invite: base + "." },
+          { case: "marker in upper case", invite: base + ".L" },
+          { case: "six parts", invite: base + ".l.d" },
+          { case: "wrong version prefix", invite: "mk2" + base.slice(3) + ".l" },
+        ],
+      };
+    })(),
     identities: {
       a: { did: A.did, pk: A.pk },
       b: { did: B.did, pk: B.pk },

@@ -41,6 +41,16 @@ test("vectors: a receiver opens the dm and the group frame from the file alone",
   assert.deepEqual(parseInvite(file.invite), { transport: "relay", cluster: INPUTS.cluster_id, token: INPUTS.join_token, secret: INPUTS.cluster_secret });
 });
 
+test("invite vectors: each mode's invite parses to its transport; every must_fail invite is refused", () => {
+  const inv = file.invites as { accept: { invite: string; transport: string }[]; must_fail: { case: string; invite: string }[] };
+  assert.equal(inv.accept.length, 3);
+  for (const a of inv.accept)
+    assert.deepEqual(parseInvite(a.invite), { transport: a.transport, cluster: INPUTS.cluster_id, token: INPUTS.join_token, secret: INPUTS.cluster_secret });
+  assert.equal(inv.must_fail.length, 5);
+  for (const c of inv.must_fail) assert.throws(() => parseInvite(c.invite), Error, c.case);
+  for (const m of ["constructor", "toString", "__proto__"]) assert.throws(() => parseInvite(inv.accept[0]!.invite + "." + m), /unknown transport marker/, m);
+});
+
 test("presence binds the cluster, kind and signing key, and direct keys are cluster scoped", () => {
   const secret = Buffer.from(INPUTS.cluster_secret, "base64url");
   const a = file.identities.a;

@@ -20,6 +20,48 @@
     "grp_nonce": "sLGys7S1tre4ubq7"
   },
   "invite": "mk1.c_0123456789abcdef0123.ck_abababababababababababababababababababababababababababababababab.AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+  "invites": {
+    "description": "Invite of each connection mode (collaboration.md §2). The fifth part is the transport marker: absent = cloud relay (mode 1), l = the machine's daemon (mode 2), d = local direct (mode 3). cluster_id, join_token and cluster_secret are those of inputs. A runtime parses each accept entry to the given transport and refuses every must_fail entry.",
+    "accept": [
+      {
+        "invite": "mk1.c_0123456789abcdef0123.ck_abababababababababababababababababababababababababababababababab.AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+        "transport": "relay",
+        "mode": 1
+      },
+      {
+        "invite": "mk1.c_0123456789abcdef0123.ck_abababababababababababababababababababababababababababababababab.AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8.l",
+        "transport": "daemon",
+        "mode": 2
+      },
+      {
+        "invite": "mk1.c_0123456789abcdef0123.ck_abababababababababababababababababababababababababababababababab.AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8.d",
+        "transport": "direct",
+        "mode": 3
+      }
+    ],
+    "must_fail": [
+      {
+        "case": "unknown transport marker",
+        "invite": "mk1.c_0123456789abcdef0123.ck_abababababababababababababababababababababababababababababababab.AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8.x"
+      },
+      {
+        "case": "empty transport marker",
+        "invite": "mk1.c_0123456789abcdef0123.ck_abababababababababababababababababababababababababababababababab.AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8."
+      },
+      {
+        "case": "marker in upper case",
+        "invite": "mk1.c_0123456789abcdef0123.ck_abababababababababababababababababababababababababababababababab.AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8.L"
+      },
+      {
+        "case": "six parts",
+        "invite": "mk1.c_0123456789abcdef0123.ck_abababababababababababababababababababababababababababababababab.AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8.l.d"
+      },
+      {
+        "case": "wrong version prefix",
+        "invite": "mk2.c_0123456789abcdef0123.ck_abababababababababababababababababababababababababababababababab.AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8.l"
+      }
+    ]
+  },
   "identities": {
     "a": {
       "did": "did:key:z6MkhFwXNFWosLeugvSf4wcL9t3uuRXueGSFTRgSvHhWj5G2",

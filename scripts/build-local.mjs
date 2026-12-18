@@ -4,30 +4,45 @@
 //   The plugin directory holds back minified or packed code and files over 256 KiB, so the
 //   plugin gets readable JavaScript compiled by tsc, one file per source module, comments
 //   kept, and a one-line entry point. tests/local/plugin-files.test.ts guards the limits.
+// Both may be in use while this runs (an installed plugin, a launcher): everything is
+// built beside its target and swapped in with rename at the end, so a failed build
+// changes nothing and a running copy never sees a half-written tree.
 import { build } from "esbuild";
 import { execFileSync } from "node:child_process";
-import { chmodSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, renameSync, rmSync, writeFileSync } from "node:fs";
 
 const out = "dist/meshkore-mcp.mjs";
+const server = "plugin/meshkore/server";
+const lib = `${server}/lib`;
+const next = `${server}/lib.next`;
+const old = `${server}/lib.old`;
+
 await build({
   entryPoints: ["src/local/cli/main.ts"],
   bundle: true,
   platform: "node",
   format: "esm",
   target: "node22",
-  outfile: out,
+  outfile: `${out}.next`,
   banner: { js: "#!/usr/bin/env node" },
   legalComments: "none",
   logLevel: "warning",
 });
-chmodSync(out, 0o755);
+chmodSync(`${out}.next`, 0o755);
 
-const lib = "plugin/meshkore/server/lib";
-rmSync(lib, { recursive: true, force: true });
-execFileSync(process.execPath, ["node_modules/typescript/bin/tsc", "-p", "tsconfig.plugin.json"], { stdio: "inherit" });
-writeFileSync(`${lib}/package.json`, '{ "type": "module" }\n');
+rmSync(next, { recursive: true, force: true });
+rmSync(old, { recursive: true, force: true });
+execFileSync(process.execPath, ["node_modules/typescript/bin/tsc", "-p", "tsconfig.plugin.json", "--outDir", next], { stdio: "inherit" });
+writeFileSync(`${next}/package.json`, '{ "type": "module" }\n');
 writeFileSync(
-  "plugin/meshkore/server/meshkore-mcp.mjs",
+  `${server}/meshkore-mcp.mjs.next`,
   "#!/usr/bin/env node\n// The plugin's entry point: the readable modules compiled from src/local (see scripts/build-local.mjs).\nimport \"./lib/local/cli/main.js\";\n",
 );
+
+// Everything built: swap in.
+renameSync(`${out}.next`, out);
+if (existsSync(lib)) renameSync(lib, old);
+renameSync(next, lib);
+renameSync(`${server}/meshkore-mcp.mjs.next`, `${server}/meshkore-mcp.mjs`);
+rmSync(old, { recursive: true, force: true });
 console.log("built", out, "and", lib);

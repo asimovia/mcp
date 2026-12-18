@@ -37,6 +37,56 @@ export const HUB_FEATURES = ["meta", "proof"];
 const META_MAX = 512;
 const FRAME_MAX = 64 * 1024;
 const SOCKETS_PER_CLUSTER = 64;
+/** Proof nonces remembered per cluster (the relay's NONCE_CACHE_MAX): full refuses joins with meta. */
+export const NONCE_MAX = 4096;
+/** Targets of one `to` list (the relay's bound). */
+const TO_MAX = 2000;
+
+const CONTENT_KEYS = ["text", "message", "msg", "content"];
+const CONTROL_KEYS = ["kind", "type", "ctl"];
+
+export type ClientFrame = { ok: true; to: string | string[] | null; payload: unknown } | { ok: false; detail: string };
+
+/**
+ * One client frame, classified exactly as the cloud relay does (collab.v1 §3.1.1;
+ * api edge/src/cluster-lib.ts parseClientFrame): a bare string or JSON scalar/array
+ * is a broadcast of itself; `{to?, payload}` is the envelope; a bare object is its
+ * own payload. Refused: a damaged JSON envelope, a nested recipient, a bad or empty
+ * `to`, more than 2,000 targets, a sealed direct without exactly one recipient, and a
+ * control frame (kind/type/ctl with no payload and no content). Same detail codes.
+ */
+export function parseClientFrame(message: string): ClientFrame {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(message);
+  } catch {
+    if (/^\s*[\[{]/.test(message) && /"(?:to|payload|kind|ctl|type)"\s*:/.test(message)) return { ok: false, detail: "invalid_json: malformed envelope" };
+  }
+  if (!parsed || typeof parsed !== "object") return { ok: true, to: null, payload: message };
+  if (Array.isArray(parsed)) {
+    if (parsed.some((v) => v && typeof v === "object" && "to" in v)) return { ok: false, detail: "invalid_to: nested recipient" };
+    return { ok: true, to: null, payload: parsed };
+  }
+  const o = parsed as Record<string, unknown>;
+  let to: string | string[] | null = null;
+  if ("to" in o) {
+    if (typeof o.to === "string" && o.to.trim()) to = o.to;
+    else if (Array.isArray(o.to)) {
+      const list = o.to.filter((h): h is string => typeof h === "string" && !!h.trim());
+      if (!list.length) return { ok: false, detail: "empty_to: `to` array had no valid handles — message NOT sent (refusing to broadcast an intended direct message)" };
+      if (list.length > TO_MAX) return { ok: false, detail: "invalid_to: too many targets" };
+      to = list.length === 1 ? list[0]! : list;
+    } else return { ok: false, detail: "invalid_to: `to` must be a non-empty handle or an array of handles — message NOT sent (omit `to` to broadcast)" };
+  }
+  const body = "payload" in o ? o.payload : o;
+  if (body && typeof body === "object" && (body as Record<string, unknown>).mk === "collab.v1" && (body as Record<string, unknown>).k === "dm" && typeof to !== "string")
+    return { ok: false, detail: "invalid_to: sealed direct messages require one recipient" };
+  if ("payload" in o) return { ok: true, to, payload: o.payload };
+  const control = CONTROL_KEYS.find((k) => k in o);
+  if (control && !CONTENT_KEYS.some((k) => typeof o[k] === "string" && o[k]))
+    return { ok: false, detail: `control_frame: \`${control}\` is not a client command — the channel is live only and has no control plane; send { to?, payload }. Frame NOT sent` };
+  return { ok: true, to, payload: o };
+}
 const RATE_PER_SEC = 10;
 const RATE_BURST = 40;
 const PROOF_WINDOW_S = 120;
@@ -85,7 +135,11 @@ export class LocalHub {
   private server: Server;
   private rooms = new Map<string, Room>();
 
-  constructor(private knows: (cluster: string, token: string) => boolean, private now = (): number => Math.floor(Date.now() / 1000)) {
+  constructor(
+    private knows: (cluster: string, token: string) => boolean,
+    private now = (): number => Math.floor(Date.now() / 1000),
+    private nonceMax = NONCE_MAX,
+  ) {
     this.server = createServer((_req, res) => res.writeHead(404).end());
     this.server.on("upgrade", (req, socket, head) => {
       try {
@@ -146,6 +200,8 @@ export class LocalHub {
       if (existing.some((s) => s.did !== did)) return refuse(socket, 409, { error: "identity_already_connected" });
       for (const [n, t] of room.nonces) if (t < now - 2 * PROOF_WINDOW_S) room.nonces.delete(n);
       if (room.nonces.has(`${did}|${r.n}`)) return refuse(socket, 401, { error: "proof_replayed" });
+      // Bounded like the relay's: a full memory of live nonces refuses further joins with meta.
+      if (room.nonces.size >= this.nonceMax) return refuse(socket, 429, { error: "join_rate_limited", detail: "too many recent joins on this cluster", retry_ms: 10_000 });
       room.nonces.set(`${did}|${r.n}`, now);
       replaced = existing;
     } else {
@@ -196,25 +252,9 @@ export class LocalHub {
     if (me.tokens < 1) return void me.ws.send(JSON.stringify({ kind: "error", detail: "rate_limited: slow down" }));
     me.tokens -= 1;
     if (Buffer.byteLength(text) > FRAME_MAX) return void me.ws.send(JSON.stringify({ kind: "error", detail: "too_large: frame over 64 KB" }));
-    let o: Record<string, unknown>;
-    try {
-      const parsed = JSON.parse(text) as unknown;
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error();
-      o = parsed as Record<string, unknown>;
-    } catch {
-      return void me.ws.send(JSON.stringify({ kind: "error", detail: "invalid_frame: JSON object expected" }));
-    }
-    if (typeof o.kind === "string" || typeof o.type === "string") return void me.ws.send(JSON.stringify({ kind: "error", detail: "control_frame: not relayed" }));
-    let to: string | string[] | null = null;
-    if ("to" in o) {
-      if (typeof o.to === "string" && HANDLE.test(o.to)) to = o.to;
-      else if (Array.isArray(o.to)) {
-        const l = o.to.filter((x): x is string => typeof x === "string" && HANDLE.test(x)).slice(0, 64);
-        if (!l.length) return void me.ws.send(JSON.stringify({ kind: "error", detail: "empty_to: no handle" }));
-        to = l;
-      } else return void me.ws.send(JSON.stringify({ kind: "error", detail: "invalid_to: bad to" }));
-    }
-    const payload = "payload" in o ? o.payload : o;
+    const f = parseClientFrame(text);
+    if (!f.ok) return void me.ws.send(JSON.stringify({ kind: "error", detail: f.detail }));
+    const { to, payload } = f;
     const data = JSON.stringify({ kind: "message", from: me.agent, ...(me.did ? { from_did: me.did } : {}), to, ts: Math.floor(now / 1000), payload });
     let delivered = 0;
     if (to) {
