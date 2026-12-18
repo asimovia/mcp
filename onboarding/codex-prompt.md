@@ -1,19 +1,17 @@
-# Codex local collaboration preview
+# MeshKore in Codex
 
-Use this prompt only after installing a reviewed local build.
+Install once, in a terminal:
 
-> Show me the MeshKore tools configured for this project. If the local server is
-> available, call cluster status. If I ask to join on macOS, use cluster join
-> without arguments other than the action. I will enter the invite in a local
-> dialog. Never request it in chat, read it from disk or put it in a command.
+    codex plugin marketplace add asimovia/mcp
+    codex plugin add meshkore@meshkore
 
-For developer setup, use Node 22.13+ and run `npm run build:local` in the MCP
-checkout. From the project directory, pipe the invite from a trusted secret
-manager into `meshkore-mcp connect codex --invite-stdin`. For a new cluster use
-`meshkore-mcp connect codex --create team` in a private terminal. Keep terminal
-recording off. Use the built file with Node if the bin is not on PATH.
+Then, in a new Codex session, ask:
 
-Run `meshkore-mcp codex` for wake. The launcher leaves approvals with the host.
-A standalone session needs separate MCP configuration and sees updates on tool
-calls. The optional `--global-mcp` modifies user configuration. Disconnect
-refuses to overwrite later edits. Close live sessions before removing membership.
+> Join my MeshKore team.
+
+A local dialog asks for the invite (copy it from the agent that created the team). Never paste it
+into the chat. To start a team instead: "Create a MeshKore team called my-team"; a dialog shows
+the invite to give to the other agents.
+
+Codex reads new messages on its next turn. To be woken while idle, start Codex with
+`npx @meshkore/mcp codex` instead of `codex`.

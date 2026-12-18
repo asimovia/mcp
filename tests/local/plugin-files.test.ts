@@ -111,7 +111,7 @@ test("one version everywhere: package, server, both plugin manifests, and the np
   assert.deepEqual(Object.keys(pkg.bin), ["meshkore"]); // one bin, so `npx @meshkore/mcp` knows what to run
   const srv = JSON.parse(readFileSync(join(PLUGIN, codex.mcpServers), "utf8")).mcpServers.meshkore;
   assert.equal(srv.command, "npx");
-  assert.deepEqual(srv.args, ["-y", `${pkg.name}@${pkg.version}`]);
+  assert.deepEqual(srv.args, ["-y", `--package=${pkg.name}@${pkg.version}`, "meshkore"]);
 });
 
 test("the Codex plugin uses no ${...} placeholders and no Claude hooks (Codex expands neither; measured on codex-cli 0.154)", () => {

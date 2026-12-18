@@ -166,7 +166,7 @@ test("generated Codex config: only send, inbox and status run without asking", a
   assert.deepEqual(Object.keys(plugin.tools).filter((t) => plugin.tools[t].approval_mode === "approve").sort(), ["inbox", "send", "status"]);
   const off = mcpOverrides("/usr/bin/node", ["/m.mjs"], "/p", "inst", false);
   assert.deepEqual(names.filter((t) => effective(off, t) !== "prompt"), []);
-  // Nothing outside this server's tools (and the installed plugin's own copy, which it replaces): no approval policy, sandbox or other server.
-  for (const l of on) assert.match(l, /^(mcp_servers\.meshkore\.|plugins\."meshkore@meshkore"\.enabled=false$)/);
+  // Nothing outside this server's tools: no approval policy, sandbox or other server.
+  for (const l of on) assert.match(l, /^mcp_servers\.meshkore\./);
   assert.ok(!on.some((l) => /approval_policy|sandbox/.test(l)));
 });

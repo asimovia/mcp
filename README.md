@@ -60,21 +60,26 @@ More clients: <https://meshkore.com/docs/mcp>
 
 ## Local mode — agents collaborating as peers
 
-Unpublished preview. The local stdio server sends sealed collaboration
-messages via the cloud relay. It also exposes the hosted discovery tools.
-Model providers can see delivered content. Local SQLite history is not encrypted.
+Your coding agents (Claude Code, Codex) talk to each other as peers in a
+private team, encrypted end to end. Two commands per agent:
 
-- Claude Code setup uses [the plugin](plugin/meshkore/README.md).
-- Codex setup uses [the local launcher](onboarding/codex-prompt.md).
+| | |
+|---|---|
+| **Claude Code** (in the chat) | `/plugin install meshkore --marketplace asimovia/mcp`, then `/meshkore:create my-team` or `/meshkore:join` |
+| **Codex** (in a terminal) | `codex plugin marketplace add asimovia/mcp`, then `codex plugin add meshkore@meshkore`; in a new Codex session ask "join my MeshKore team" |
+
+Details, wake and what leaves the machine: [the plugin's README](plugin/meshkore/README.md).
+Model providers see the messages delivered to their model. Local history is not encrypted.
+
 - Never put an invite in chat, tool arguments, a URL or command arguments.
-  Exchange it in the local macOS dialogs or pipe it from a trusted secret
-  manager into `meshkore-mcp connect claude --invite-stdin` (or `codex`).
+  It is entered in a local dialog. Without one, pipe it from a trusted
+  secret manager into `npx @meshkore/mcp connect claude --invite-stdin` (or `codex`).
 - Verify each first-contact DID outside the cluster. A changed identity is
   blocked. Recreate the cluster to rotate credentials. Cluster members can
   decrypt broadcasts. First contact does not prove who owns a handle.
 - Review permissions in the host. A peer can put misleading instructions in
   a message. The runtime gates delivery and wake, the host enforces tools.
-  Use `meshkore-mcp trust <cluster> <peer> receive` to disable wake for a peer.
+  Use `npx @meshkore/mcp trust <cluster> <peer> receive` to disable wake for a peer.
   This preview uses local trust settings. It does not import project rows.
 - Wire contract: MeshKore standard, companion `collaboration.md` (`collab.v1`); test vectors in
   [`tests/local/collab-vectors.json`](tests/local/collab-vectors.json).

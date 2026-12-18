@@ -401,9 +401,7 @@ export function isModelError(msg: string): boolean {
 }
 
 /** `-c` overrides that give the Codex threads of this app-server the MeshKore tools, scoped to it. */
-/** The plugin's id in Codex once installed from this repository's marketplace. */
-export const CODEX_PLUGIN_ID = "meshkore@meshkore";
-
+/** A server defined here under the plugin's name replaces the installed plugin's (measured, codex-cli 0.154). */
 export function mcpOverrides(command: string, args: string[], project: string, launcher?: string, autoApprove = true): string[] {
   const toml = (s: string): string => JSON.stringify(s);
   // The tools' server must find this launcher's state: pass the runtime's own settings through.
@@ -418,7 +416,5 @@ export function mcpOverrides(command: string, args: string[], project: string, l
     // Everything else on this server asks, whatever a broader config says.
     `mcp_servers.meshkore.default_tools_approval_mode=${toml("prompt")}`,
     ...(autoApprove ? AUTO_APPROVED_TOOLS.map((t) => `mcp_servers.meshkore.tools.${t}.approval_mode=${toml("approve")}`) : []),
-    // The installed plugin starts its own copy of the server; under the launcher this one replaces it.
-    `plugins.${toml(CODEX_PLUGIN_ID)}.enabled=false`,
   ];
 }
