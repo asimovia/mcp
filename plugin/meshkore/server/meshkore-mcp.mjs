@@ -1084,10 +1084,8 @@ var ClusterLink = class extends EventEmitter2 {
       this.clearTimers();
       if (this.stopped)
         return;
-      if (code === 4001) {
-        log("warn", "another process connected with this identity; this link stops", { cluster: this.o.cluster, agent: this.o.agent });
-        return this.set("replaced", "another process connected with this identity");
-      }
+      if (code === 4001)
+        return this.replaced();
       this.set("offline", `closed ${code} ${reason}`.trim());
       this.schedule(false);
     });
@@ -1114,12 +1112,34 @@ var ClusterLink = class extends EventEmitter2 {
     if (!kind)
       return;
     const frame = { ...f, kind };
+    if (kind === "closed" && (f.reason === "replaced" || f.code === 4001)) {
+      this.replaced();
+      return;
+    }
     if (kind === "ready") {
       this.attempt = 0;
       this.features = Array.isArray(f.features) ? f.features.filter((x) => typeof x === "string") : [];
       this.set("ready", "");
     }
     this.emit("frame", frame);
+  }
+  /**
+   * The relay gave this name to a newer connection with the same identity (a
+   * valid proof): another process of ours. Stop here and do not take it back
+   * on our own, or the two would push each other out forever.
+   */
+  replaced() {
+    if (this.state === "replaced")
+      return;
+    const ws = this.ws;
+    this.ws = null;
+    this.clearTimers();
+    if (this.retry)
+      clearTimeout(this.retry);
+    this.retry = null;
+    ws?.terminate();
+    log("warn", "another process connected with this identity; this link stops", { cluster: this.o.cluster, agent: this.o.agent });
+    this.set("replaced", "another process connected with this identity");
   }
   tick() {
     const now = Date.now();

@@ -150,3 +150,21 @@ test("another identity under the same name: 409, slow retry, a clear notice", as
   assert.equal(l.state, "offline");
   assert.equal(m.link.state, "ready", "the holder keeps its name");
 });
+
+test("the relay's closed/replaced frame alone (no close code arrives) ends in replaced, without reconnecting", async () => {
+  const r3 = new FakeRelay({ replaceNotice: "frame-only" });
+  extra.push(r3);
+  const b3 = await r3.start();
+  const a = rt(b3);
+  await a.createCluster("p7", "codex-g");
+  await until(() => member(a).link.state === "ready", 3000, "ready");
+  const other = twin(a, b3);
+  other.start();
+  await until(() => member(a).link.state === "replaced", 3000, "replaced by the frame");
+  const joins = () => r3.joins.filter((j) => j.agent === "codex-g").length;
+  const j0 = joins();
+  await sleep(1000);
+  assert.equal(joins(), j0, "no reconnect on its own");
+  assert.equal(other.state, "ready");
+  assert.ok(a.drain().notices.some((t) => /Another process connected/.test(t)));
+});

@@ -4,6 +4,8 @@ import { identityFromSecret, sharedSecret } from "../../src/local/crypto/keys.js
 import { dmKey, encodeMeta, grpKey, metaMac, seal, signEnvelope } from "../../src/local/crypto/seal.js";
 import { formatInvite } from "../../src/local/protocol/invite.js";
 import { b64u, canonical } from "../../src/local/util/enc.js";
+import { proofInput } from "../../src/local/net/link.js";
+import { signEd25519 } from "../../src/local/crypto/keys.js";
 
 const bytes = (start: number): Buffer => Buffer.from(Array.from({ length: 32 }, (_, i) => (start + i) & 0xff));
 const nonce = (start: number): Buffer => Buffer.from(Array.from({ length: 12 }, (_, i) => (start + i) & 0xff));
@@ -17,6 +19,9 @@ export const INPUTS = {
   dm_nonce: b64u(nonce(0xa0)),
   grp_nonce: b64u(nonce(0xb0)),
 };
+
+/** Join proof inputs (kept out of `inputs`, as in the companion's file). */
+const PROOF = { ts: 1797500000, n: b64u(Buffer.from(Array.from({ length: 16 }, (_, i) => 0xc0 + i))) };
 
 export function buildVectors(): Record<string, unknown> {
   const I = INPUTS;
@@ -104,5 +109,30 @@ export function buildVectors(): Record<string, unknown> {
       { case: "dm with one ciphertext byte flipped", flip_byte: 0 },
       { case: "meta MAC computed with another cluster secret", secret: b64u(bytes(0x01)) },
     ],
+    proof: (() => {
+      const msg = proofInput(I.cluster_id, I.a.agent, PROOF.ts, PROOF.n);
+      const sig = signEd25519(I.a.ed_seed, msg);
+      const json = JSON.stringify({ ts: PROOF.ts, n: PROOF.n, sig });
+      return {
+        description: "Join proof (collaboration.md \u00a73.1.2), identity a. message is signed as UTF-8 with the Ed25519 key of did; json is the exact proof object (keys ts, n, sig); param is base64url(json), the value of ?proof=. A relay accepts it only while its clock is within 120 s of ts.",
+        cluster_id: I.cluster_id,
+        agent: I.a.agent,
+        did: A.did,
+        ts: PROOF.ts,
+        n: PROOF.n,
+        message: Buffer.from(msg).toString("utf8"),
+        sig,
+        json,
+        param: b64u(Buffer.from(json, "utf8")),
+        must_fail: [
+          { case: "same proof presented for another agent handle", agent: I.b.agent, error: "proof_invalid" },
+          { case: "same proof presented in another cluster", cluster_id: "c_ffffffffffffffffffff", error: "proof_invalid" },
+          { case: "same proof presented with identity b's did", did: B.did, error: "proof_invalid" },
+          { case: "relay clock 121 s after ts", now: PROOF.ts + 121, error: "proof_expired" },
+          { case: "presented a second time within 240 s", error: "proof_replayed" },
+          { case: "meta without proof", error: "proof_required" },
+        ],
+      };
+    })(),
   };
 }

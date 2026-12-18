@@ -6,6 +6,7 @@ import { dmKey, grpKey, open, verifyEnvelopeSig, verifyMeta, type Sealed } from 
 import { identityFromSecret } from "../../src/local/crypto/keys.js";
 import { canonical } from "../../src/local/util/enc.js";
 import { parseInvite } from "../../src/local/protocol/invite.js";
+import { checkJoinProof } from "./fakes/relay.js";
 
 const file = JSON.parse(readFileSync(new URL("./collab-vectors.json", import.meta.url), "utf8")) as Record<string, any>;
 
@@ -49,4 +50,30 @@ test("presence binds the cluster, kind and signing key, and direct keys are clus
   }
   assert.equal(verifyMeta(secret,"other",INPUTS.a.agent,a.did,file.meta.a.param),null);
   assert.notEqual(dmKey(INPUTS.b.x_private,a.pk,secret,"other").toString("base64url"),file.keys.dm_key_ab);
+});
+
+test("join proof vector: built by the client, accepted once, and every must_fail case refused", () => {
+  const p = file.proof;
+  const base = { cluster: p.cluster_id, agent: p.agent, did: p.did, raw: p.param, now: p.ts };
+  assert.deepEqual(checkJoinProof(base), { n: p.n });
+  const seen = new Set<string>([p.n]);
+  for (const c of p.must_fail as Record<string, any>[]) {
+    const got =
+      c.error === "proof_replayed" ? (seen.has(p.n) ? "proof_replayed" : "accepted")
+      : c.error === "proof_required" ? checkJoinProof({ ...base, raw: null })
+      : checkJoinProof({ ...base, ...(c.agent ? { agent: c.agent } : {}), ...(c.cluster_id ? { cluster: c.cluster_id } : {}), ...(c.did ? { did: c.did } : {}), ...(c.now ? { now: c.now } : {}) });
+    assert.equal(got, c.error, c.case);
+  }
+  assert.deepEqual(checkJoinProof({ ...base, now: p.ts + 120 }), { n: p.n }, "120 s is still inside the window");
+});
+
+test("vectors: the shared sections are identical to the standard companion's file", () => {
+  const companion = new URL("../../../api/edge/src/standard/companions/collab-vectors.json", import.meta.url);
+  let other: Record<string, unknown>;
+  try {
+    other = JSON.parse(readFileSync(companion, "utf8"));
+  } catch {
+    return; // the api worktree is not beside this checkout (CI): the file test above still pins the values
+  }
+  for (const k of Object.keys(other)) if (k in file) assert.deepEqual(file[k], other[k], k);
 });

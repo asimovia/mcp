@@ -26,8 +26,26 @@ export interface FakeRelayOptions {
   proof?: boolean;
   /** Accepted clock skew of a proof, seconds. */
   proofWindowSecs?: number;
+  /** How a replaced socket is told: the `closed` frame then close 4001 (the real relay), or the frame only (a close that never arrives). */
+  replaceNotice?: "frame+close" | "frame-only";
   /** The relay's clock (tests move it to put a client out of the window). */
   now?: () => number;
+}
+
+/** The relay's proof check except the nonce memory: an error code, or the accepted proof's nonce. */
+export function checkJoinProof(a: { cluster: string; agent: string; did: string; raw: string | null; now: number; windowSecs?: number }): string | { n: string } {
+  if (!a.raw) return "proof_required";
+  let p: { ts?: unknown; n?: unknown; sig?: unknown };
+  try {
+    p = JSON.parse(Buffer.from(a.raw, "base64url").toString("utf8"));
+  } catch {
+    return "proof_invalid";
+  }
+  if (!Number.isInteger(p.ts) || typeof p.n !== "string" || typeof p.sig !== "string") return "proof_invalid";
+  if (Buffer.from(p.n, "base64url").length !== 16 || /[=+/]/.test(p.n)) return "proof_invalid";
+  if (!verifyEd25519(a.did, proofInput(a.cluster, a.agent, p.ts as number, p.n), p.sig)) return "proof_invalid";
+  if (Math.abs(a.now - (p.ts as number)) > (a.windowSecs ?? 120)) return "proof_expired";
+  return { n: p.n };
 }
 
 export class FakeRelay {
@@ -44,6 +62,7 @@ export class FakeRelay {
   private proof: boolean;
   private window: number;
   now: () => number;
+  replaceNotice: "frame+close" | "frame-only";
   private nonces = new Map<string, number>();
 
   constructor(o: FakeRelayOptions = {}) {
@@ -51,6 +70,7 @@ export class FakeRelay {
     this.proof = o.proof !== false;
     this.window = o.proofWindowSecs ?? 120;
     this.now = o.now ?? (() => Math.floor(Date.now() / 1000));
+    this.replaceNotice = o.replaceNotice ?? "frame+close";
     this.server = createServer((req, res) => {
       if (req.method === "POST" && req.url === "/v1/clusters") {
         let body = "";
@@ -109,7 +129,8 @@ export class FakeRelay {
       for (const s of previous) {
         c.socks.delete(s);
         s.replaced = true;
-        s.ws.close(4001, "replaced");
+        s.ws.send(JSON.stringify({ kind: "closed", reason: "replaced", code: 4001 }));
+        if (this.replaceNotice === "frame+close") s.ws.close(4001, "replaced");
       }
       const me: Sock = { ws, agent, did, meta: metaRaw };
       const wasOnline = previous.length > 0 || [...c.socks].some((s) => s.agent === agent);
@@ -131,19 +152,10 @@ export class FakeRelay {
   }
 
   private checkProof(cluster: string, agent: string, did: string, raw: string | null): string | null {
-    if (!raw) return "proof_required";
-    let p: { ts?: unknown; n?: unknown; sig?: unknown };
-    try {
-      p = JSON.parse(Buffer.from(raw, "base64url").toString("utf8"));
-    } catch {
-      return "proof_invalid";
-    }
-    if (!Number.isInteger(p.ts) || typeof p.n !== "string" || typeof p.sig !== "string") return "proof_invalid";
-    if (Buffer.from(p.n, "base64url").length !== 16 || /[=+/]/.test(p.n)) return "proof_invalid";
-    if (!verifyEd25519(did, proofInput(cluster, agent, p.ts as number, p.n), p.sig)) return "proof_invalid";
     const now = this.now();
-    if (Math.abs(now - (p.ts as number)) > this.window) return "proof_expired";
-    const key = `${cluster}|${did}|${p.n}`;
+    const r = checkJoinProof({ cluster, agent, did, raw, now, windowSecs: this.window });
+    if (typeof r === "string") return r;
+    const key = `${cluster}|${did}|${r.n}`;
     for (const [k, t] of this.nonces) if (t < now - 2 * this.window) this.nonces.delete(k);
     if (this.nonces.has(key)) return "proof_replayed";
     this.nonces.set(key, now);

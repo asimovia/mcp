@@ -186,12 +186,7 @@ export class ClusterLink extends EventEmitter<LinkEvents> {
       this.ws = null;
       this.clearTimers();
       if (this.stopped) return;
-      if (code === 4001) {
-        // The relay gave this name to a newer connection with the same identity (a
-        // valid proof): another process of ours. Do not take it back on our own.
-        log("warn", "another process connected with this identity; this link stops", { cluster: this.o.cluster, agent: this.o.agent });
-        return this.set("replaced", "another process connected with this identity");
-      }
+      if (code === 4001) return this.replaced();
       this.set("offline", `closed ${code} ${reason}`.trim());
       this.schedule(false);
     });
@@ -217,12 +212,35 @@ export class ClusterLink extends EventEmitter<LinkEvents> {
     const kind = typeof f.kind === "string" ? f.kind : typeof f.type === "string" ? f.type : "";
     if (!kind) return;
     const frame = { ...f, kind } as Frame;
+    if (kind === "closed" && (f.reason === "replaced" || f.code === 4001)) {
+      // The relay says so before closing 4001, because that close code does not
+      // always reach the client (the socket can hang in CLOSING with no event).
+      this.replaced();
+      return;
+    }
     if (kind === "ready") {
       this.attempt = 0;
       this.features = Array.isArray(f.features) ? (f.features as unknown[]).filter((x): x is string => typeof x === "string") : [];
       this.set("ready", "");
     }
     this.emit("frame", frame);
+  }
+
+  /**
+   * The relay gave this name to a newer connection with the same identity (a
+   * valid proof): another process of ours. Stop here and do not take it back
+   * on our own, or the two would push each other out forever.
+   */
+  private replaced(): void {
+    if (this.state === "replaced") return;
+    const ws = this.ws;
+    this.ws = null; // its close event, whenever it comes, no longer schedules a retry
+    this.clearTimers();
+    if (this.retry) clearTimeout(this.retry);
+    this.retry = null;
+    ws?.terminate();
+    log("warn", "another process connected with this identity; this link stops", { cluster: this.o.cluster, agent: this.o.agent });
+    this.set("replaced", "another process connected with this identity");
   }
 
   private tick(): void {

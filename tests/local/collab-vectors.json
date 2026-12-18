@@ -86,5 +86,47 @@
       "case": "meta MAC computed with another cluster secret",
       "secret": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA"
     }
-  ]
+  ],
+  "proof": {
+    "description": "Join proof (collaboration.md §3.1.2), identity a. message is signed as UTF-8 with the Ed25519 key of did; json is the exact proof object (keys ts, n, sig); param is base64url(json), the value of ?proof=. A relay accepts it only while its clock is within 120 s of ts.",
+    "cluster_id": "c_0123456789abcdef0123",
+    "agent": "claude-backend",
+    "did": "did:key:z6MkhFwXNFWosLeugvSf4wcL9t3uuRXueGSFTRgSvHhWj5G2",
+    "ts": 1797500000,
+    "n": "wMHCw8TFxsfIycrLzM3Ozw",
+    "message": "collab.v1 join|c_0123456789abcdef0123|claude-backend|1797500000|wMHCw8TFxsfIycrLzM3Ozw",
+    "sig": "gX_k667bq8DlL9-0uUDo-yiPyflszQB5f74s7ijDQha3c5hrfy2FGRuHHCQzOQ08DG5bnP2Pm6ZBgI-7W3XCCA",
+    "json": "{\"ts\":1797500000,\"n\":\"wMHCw8TFxsfIycrLzM3Ozw\",\"sig\":\"gX_k667bq8DlL9-0uUDo-yiPyflszQB5f74s7ijDQha3c5hrfy2FGRuHHCQzOQ08DG5bnP2Pm6ZBgI-7W3XCCA\"}",
+    "param": "eyJ0cyI6MTc5NzUwMDAwMCwibiI6IndNSEN3OFRGeHNmSXljckx6TTNPenciLCJzaWciOiJnWF9rNjY3YnE4RGxMOS0wdVVEby15aVB5ZmxzelFCNWY3NHM3aWpEUWhhM2M1aHJmeTJGR1J1SEhDUXpPUTA4REc1Ym5QMlBtNlpCZ0ktN1czWENDQSJ9",
+    "must_fail": [
+      {
+        "case": "same proof presented for another agent handle",
+        "agent": "codex-frontend",
+        "error": "proof_invalid"
+      },
+      {
+        "case": "same proof presented in another cluster",
+        "cluster_id": "c_ffffffffffffffffffff",
+        "error": "proof_invalid"
+      },
+      {
+        "case": "same proof presented with identity b's did",
+        "did": "did:key:z6Mkg26jczDiqsPK4momfvhZTTyFefWEyxYiSisFJ2wWJFkg",
+        "error": "proof_invalid"
+      },
+      {
+        "case": "relay clock 121 s after ts",
+        "now": 1797500121,
+        "error": "proof_expired"
+      },
+      {
+        "case": "presented a second time within 240 s",
+        "error": "proof_replayed"
+      },
+      {
+        "case": "meta without proof",
+        "error": "proof_required"
+      }
+    ]
+  }
 }
