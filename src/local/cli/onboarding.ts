@@ -21,6 +21,7 @@ import { isTrustLevel, TRUST_LEVELS } from "../runtime/policy.js";
 import { readPeersRow, type PolicySource } from "../runtime/project-policy.js";
 import { USER_AGENT, relayBase, stateConfig } from "../net/relay-api.js";
 import { flag, type Args } from "./args.js";
+import { resolveCodexBin } from "../adapters/codex-queue.js";
 
 const out = (s: string): void => void process.stdout.write(s + "\n");
 
@@ -243,9 +244,21 @@ export function status(): number {
     const unread = s.get<{ n: number }>("SELECT COUNT(*) n FROM inbox WHERE cluster=? AND agent=? AND surfaced_at IS NULL", m.cluster, m.agent)?.n ?? 0;
     out(`${m.kind.padEnd(12)} ${m.agent.padEnd(24)} cluster ${m.name ?? m.cluster} · project ${m.project} · waiting to send ${open} · unread ${unread}`);
   }
-  for (const r of s.liveRuntimes()) out(`running: pid ${r.pid} ${r.kind} ${r.role} · ${r.project}${r.session_id ? ` · session ${r.session_id.slice(0, 8)}` : ""}`);
+  for (const r of s.liveRuntimes()) out(`running: pid ${r.pid} ${r.kind} ${r.role} · ${r.project}${r.session_id ? ` · session ${r.session_id.slice(0, 8)}` : ""}${r.kind === "codex" ? ` · wake: ${codexWake(r)}` : ""}`);
   s.close();
   return 0;
+}
+
+/**
+ * Which path wakes a running Codex session, read from outside it: the launcher's app-server,
+ * the Codex queue (needs the session's thread id and a codex binary), or its next turn.
+ * The binary is looked for from this process, so the session's own answer (`status` tool) wins.
+ */
+function codexWake(r: { role: string; session_id: string | null }): string {
+  if (r.role === "launcher") return "launcher";
+  if (!r.session_id) return "next turn (no Codex thread id yet)";
+  const bin = resolveCodexBin();
+  return bin.path ? "queue" : `next turn (${bin.via})`;
 }
 
 export async function doctor(): Promise<number> {
@@ -258,6 +271,8 @@ export async function doctor(): Promise<number> {
     const r = spawnSync(bin, args, { encoding: "utf8" });
     out(`${ok(r.status === 0)}${bin} ${r.status === 0 ? r.stdout.trim() : "not found"}`);
   }
+  const bin = resolveCodexBin();
+  out(`${ok(!!bin.path)}codex wake (codex queue): ${bin.path ? `binary from ${bin.via}` : `${bin.via}; a Codex session then reads messages on its next turn`}`);
   const base = relayBase();
   try {
     const t0 = Date.now();

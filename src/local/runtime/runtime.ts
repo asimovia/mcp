@@ -72,6 +72,13 @@ export interface Waker {
   confirms?: boolean;
   /** True when the last batch was folded into a turn a person started: a person stands behind the answer. */
   attended?(): boolean;
+  /**
+   * True when `deliver` only announces (a fixed notice, no peer text): the messages stay unread and
+   * reach the session through the inbox path. One announcement at a time, one attempt per message.
+   */
+  announces?: boolean;
+  /** One line for `status`: which wake path this is, or why there is none. */
+  describe?(): string;
 }
 
 export interface Peer {
@@ -165,7 +172,8 @@ export class RuntimeError extends Error {
   }
 }
 
-const NAME = /^[a-z0-9][a-z0-9_.-]{0,62}$/;
+/** A handle: the only shape a peer name is accepted in, anywhere. */
+export const NAME = /^[a-z0-9][a-z0-9_.-]{0,62}$/;
 
 export function ancestors(pid: number = process.pid, depth = 8): number[] {
   const out: number[] = [];
@@ -199,6 +207,13 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
   waker: Waker | null = null;
   /** Host session bound to this runtime (Claude Code session id, Codex thread id). */
   sessionId: string | null = null;
+  /**
+   * Takes the host thread id an agent passed in a tool call (already validated). Set by the
+   * adapter that can use it (Codex without the launcher); null everywhere else, where it is ignored.
+   */
+  threadSink: ((id: string) => void) | null = null;
+  /** Messages a waker announced and the session has not read yet (`announces`). */
+  private announced = new Map<string, { cluster: string; agent: string; id: string }>();
   private ownStore: boolean;
   private relay: string;
   readonly transport: Transport;
@@ -1222,7 +1237,12 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
 
   /** Start a turn for the messages that may wake this session, within the limits. */
   async pumpWake(): Promise<void> {
-    if (this.stopped || this.pumping || !this.waker || this.activation.active || !this.waker.ready()) return;
+    if (this.stopped || this.pumping || !this.waker) return;
+    // What was announced has been read: the turn it started is under way, so that activation is over.
+    if (this.announced.size && !this.announcedUnread()) this.activationEnded();
+    if (this.activation.active || !this.waker.ready()) return;
+    // One announcement at a time: nothing more is queued until the session has read its inbox.
+    if (this.waker.announces && this.announced.size) return;
     if (this.store.sessionCount(this.project, this.kind, this.instance, this.sessionId, Date.now() - this.limits.cooldownMs) > 0) return;
     if (Date.now() - this.activation.lastAt < this.limits.cooldownMs) return; // the sweep comes back; arrivals meanwhile are batched
     this.pumping = true;
@@ -1265,6 +1285,9 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
       if (this.stopped || this.waker !== waker) return;
       if (!ok) {
         this.activation.lastAt = Date.now();
+        // An announcement is tried once per message: these wait in the inbox for the next turn.
+        if (waker.announces)
+          for (const c of chosen) this.store.run("UPDATE inbox SET wake=0 WHERE cluster=? AND agent=? AND id=? AND wake=1", c.m.cluster, c.m.agent, c.r.id);
         return;
       }
       const now = Date.now();
@@ -1272,7 +1295,9 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
       this.store.run("INSERT INTO session_budget VALUES(?,?,?,?,?)", this.project, this.kind, this.instance, this.sessionId ?? "", now);
       const counted = new Set<string>();
       for (const c of chosen) {
-        this.markDelivered(c.m, c.r, this.waker.confirms !== false);
+        // Announced only: the text is still unread, and is marked when the session reads its inbox.
+        if (waker.announces) this.announced.set(`${c.m.cluster}|${c.m.agent}|${c.r.id}`, { cluster: c.m.cluster, agent: c.m.agent, id: c.r.id });
+        else this.markDelivered(c.m, c.r, this.waker.confirms !== false);
         for (const key of [`${c.m.cluster}|*`, `${c.m.cluster}|${c.r.peer}`]) {
           if (counted.has(key)) continue;
           counted.add(key);
@@ -1283,6 +1308,22 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
     } finally {
       this.pumping = false;
     }
+  }
+
+  /** Is anything that was announced still unread? Forgets what was read, refused or removed since. */
+  private announcedUnread(): boolean {
+    for (const [key, a] of this.announced) {
+      const r = this.store.inboxRow(a.cluster, a.agent, a.id);
+      if (!r || r.surfaced_at !== null) this.announced.delete(key);
+    }
+    return this.announced.size > 0;
+  }
+
+  /** Which wake path serves this session, in words (`status`, `doctor`). */
+  wakePath(): string {
+    if (this.waker?.describe) return this.waker.describe();
+    if (this.waker) return this.waker.name;
+    return this.kind === "codex" ? "next turn (this process has no wake path)" : "next interaction only";
   }
 
   /** The host confirmed the injection: only now is `accepted_by_session` claimed. */

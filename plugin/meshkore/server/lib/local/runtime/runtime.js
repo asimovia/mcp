@@ -85,7 +85,8 @@ export class RuntimeError extends Error {
         this.code = code;
     }
 }
-const NAME = /^[a-z0-9][a-z0-9_.-]{0,62}$/;
+/** A handle: the only shape a peer name is accepted in, anywhere. */
+export const NAME = /^[a-z0-9][a-z0-9_.-]{0,62}$/;
 export function ancestors(pid = process.pid, depth = 8) {
     const out = [];
     let cur = pid;
@@ -111,6 +112,13 @@ export class Runtime extends EventEmitter {
     waker = null;
     /** Host session bound to this runtime (Claude Code session id, Codex thread id). */
     sessionId = null;
+    /**
+     * Takes the host thread id an agent passed in a tool call (already validated). Set by the
+     * adapter that can use it (Codex without the launcher); null everywhere else, where it is ignored.
+     */
+    threadSink = null;
+    /** Messages a waker announced and the session has not read yet (`announces`). */
+    announced = new Map();
     ownStore;
     relay;
     transport;
@@ -1205,7 +1213,15 @@ export class Runtime extends EventEmitter {
     }
     /** Start a turn for the messages that may wake this session, within the limits. */
     async pumpWake() {
-        if (this.stopped || this.pumping || !this.waker || this.activation.active || !this.waker.ready())
+        if (this.stopped || this.pumping || !this.waker)
+            return;
+        // What was announced has been read: the turn it started is under way, so that activation is over.
+        if (this.announced.size && !this.announcedUnread())
+            this.activationEnded();
+        if (this.activation.active || !this.waker.ready())
+            return;
+        // One announcement at a time: nothing more is queued until the session has read its inbox.
+        if (this.waker.announces && this.announced.size)
             return;
         if (this.store.sessionCount(this.project, this.kind, this.instance, this.sessionId, Date.now() - this.limits.cooldownMs) > 0)
             return;
@@ -1260,6 +1276,10 @@ export class Runtime extends EventEmitter {
                 return;
             if (!ok) {
                 this.activation.lastAt = Date.now();
+                // An announcement is tried once per message: these wait in the inbox for the next turn.
+                if (waker.announces)
+                    for (const c of chosen)
+                        this.store.run("UPDATE inbox SET wake=0 WHERE cluster=? AND agent=? AND id=? AND wake=1", c.m.cluster, c.m.agent, c.r.id);
                 return;
             }
             const now = Date.now();
@@ -1267,7 +1287,11 @@ export class Runtime extends EventEmitter {
             this.store.run("INSERT INTO session_budget VALUES(?,?,?,?,?)", this.project, this.kind, this.instance, this.sessionId ?? "", now);
             const counted = new Set();
             for (const c of chosen) {
-                this.markDelivered(c.m, c.r, this.waker.confirms !== false);
+                // Announced only: the text is still unread, and is marked when the session reads its inbox.
+                if (waker.announces)
+                    this.announced.set(`${c.m.cluster}|${c.m.agent}|${c.r.id}`, { cluster: c.m.cluster, agent: c.m.agent, id: c.r.id });
+                else
+                    this.markDelivered(c.m, c.r, this.waker.confirms !== false);
                 for (const key of [`${c.m.cluster}|*`, `${c.m.cluster}|${c.r.peer}`]) {
                     if (counted.has(key))
                         continue;
@@ -1281,6 +1305,23 @@ export class Runtime extends EventEmitter {
         finally {
             this.pumping = false;
         }
+    }
+    /** Is anything that was announced still unread? Forgets what was read, refused or removed since. */
+    announcedUnread() {
+        for (const [key, a] of this.announced) {
+            const r = this.store.inboxRow(a.cluster, a.agent, a.id);
+            if (!r || r.surfaced_at !== null)
+                this.announced.delete(key);
+        }
+        return this.announced.size > 0;
+    }
+    /** Which wake path serves this session, in words (`status`, `doctor`). */
+    wakePath() {
+        if (this.waker?.describe)
+            return this.waker.describe();
+        if (this.waker)
+            return this.waker.name;
+        return this.kind === "codex" ? "next turn (this process has no wake path)" : "next interaction only";
     }
     /** The host confirmed the injection: only now is `accepted_by_session` claimed. */
     markDelivered(m, r, confirmed = true) {

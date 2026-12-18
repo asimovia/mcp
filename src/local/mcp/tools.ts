@@ -15,6 +15,7 @@ import { confirmLocal, localInvite, showInvite } from "../cli/dialog.js";
 import { listToolDefinitions } from "../../tools/index.js";
 import { RuntimeError, type Runtime } from "../runtime/runtime.js";
 import { STATUSES, type Priority, type Reference } from "../protocol/envelope.js";
+import { parseThreadId } from "../adapters/codex-queue.js";
 
 export interface LocalTool {
   name: string;
@@ -25,6 +26,15 @@ export interface LocalTool {
 
 const str = (v: unknown): string | undefined => (typeof v === "string" && v.trim() ? v.trim() : undefined);
 const num = (v: unknown): number | undefined => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
+
+const THREAD_PARAM = "Codex only: this session's thread id, the value of $CODEX_THREAD_ID (read it with the shell tool), so a peer's message wakes this session";
+/** `thread`: absent, or a UUID. It becomes a process argument, so anything else is refused before any other effect. */
+function threadArg(a: Record<string, unknown>): string | undefined {
+  if (a.thread === undefined || a.thread === null) return undefined;
+  const id = parseThreadId(a.thread);
+  if (!id) throw new RuntimeError("BAD_THREAD", "thread must be the Codex thread id: a UUID, the value of $CODEX_THREAD_ID");
+  return id;
+}
 
 const cluster: LocalTool = {
   name: "cluster",
@@ -47,10 +57,17 @@ const cluster: LocalTool = {
         description: "create: where the cluster lives — relay (default, our cloud relay, end-to-end encrypted), local (this machine's MeshKore daemon), direct (this machine only, no network). Join reads it from the invite.",
       },
       relay: { type: "string", description: "create/join: relay address to use instead of the default (only https, or http on loopback for a test relay)" },
+      thread: { type: "string", description: `create/join. ${THREAD_PARAM}` },
     },
     required: ["action"],
   },
   async run(rt, a) {
+    const thread = threadArg(a);
+    // Known before the membership exists; stored with it once it does (the adapter keeps it per membership).
+    const bind = <T>(r: T): T => {
+      if (thread) rt.threadSink?.(thread);
+      return r;
+    };
     switch (a.action) {
       case "create": {
         const t = str(a.transport);
@@ -62,7 +79,7 @@ const cluster: LocalTool = {
         if (a.open === true && a.protected === true) throw new RuntimeError("BAD_ARGS", "A team is either open or protected");
         if (local && a.protected !== true) {
           const r = await rt.openTeam(str(a.name) ?? "team", str(a.agent_name), transport, true);
-          return { ...r, protection: "open (this computer's user joins by name)", link: await rt.connectionState(r.cluster) };
+          return bind({ ...r, protection: "open (this computer's user joins by name)", link: await rt.connectionState(r.cluster) });
         }
         await confirmLocal(
           transport === "direct" ? "Create a private cluster on this computer only (no network)?"
@@ -71,7 +88,7 @@ const cluster: LocalTool = {
         );
         const result = await rt.createCluster(str(a.name) ?? "team", str(a.agent_name), { transport, relay: str(a.relay) });
         await showInvite(result.invite);
-        return { cluster: result.cluster, agent: result.agent, link: await rt.connectionState(result.cluster) };
+        return bind({ cluster: result.cluster, agent: result.agent, link: await rt.connectionState(result.cluster) });
       }
       case "join": {
         if (a.invite !== undefined) throw new RuntimeError("SECRET", "Enter the invite only in the local dialog");
@@ -79,10 +96,10 @@ const cluster: LocalTool = {
         if (byName) {
           const t = str(a.transport);
           const r = await rt.joinOpenTeam(byName, str(a.agent_name), t === "local" ? "daemon" : t === "direct" ? "direct" : undefined);
-          return { ...r, link: await rt.connectionState(r.cluster) };
+          return bind({ ...r, link: await rt.connectionState(r.cluster) });
         }
         const r = rt.join(await localInvite(), str(a.agent_name), { relay: str(a.relay) });
-        return { ...r, link: await rt.connectionState(r.cluster) };
+        return bind({ ...r, link: await rt.connectionState(r.cluster) });
       }
       case "leave": {
         await confirmLocal("Leave this cluster and delete this local membership and its messages?");
@@ -90,7 +107,7 @@ const cluster: LocalTool = {
       }
       case "list":
       case "status":
-        return { clusters: rt.clusters(), ...(a.action === "status" ? { me: rt.getState() } : {}) };
+        return { clusters: rt.clusters(), ...(a.action === "status" ? { me: rt.getState(), wake: rt.wakePath() } : {}) };
       case "members":
         return { peers: rt.peersOf(str(a.cluster)) };
       case "reconnect":
@@ -182,19 +199,22 @@ const status: LocalTool = {
       task: { type: "string" },
       role: { type: "string" },
       capabilities: { type: "array", items: { type: "string" } },
+      thread: { type: "string", description: `set. ${THREAD_PARAM}` },
     },
     required: ["action"],
   },
   run(rt, a) {
+    const thread = threadArg(a);
     if (a.action === "set") {
+      if (thread) rt.threadSink?.(thread);
       const patch: Record<string, unknown> = {};
       if (str(a.status)) patch.status = str(a.status);
       if (typeof a.task === "string") patch.task = a.task;
       if (str(a.role)) patch.role = str(a.role);
       if (Array.isArray(a.capabilities)) patch.capabilities = a.capabilities.filter((x) => typeof x === "string").slice(0, 12);
-      return { me: rt.setState(patch), pending_threads: rt.pendingThreads() };
+      return { me: rt.setState(patch), ...(thread ? { wake: rt.wakePath() } : {}), pending_threads: rt.pendingThreads() };
     }
-    return { me: rt.getState(), session: rt.sessionId, wake: rt.waker?.name ?? "next interaction only", clusters: rt.clusters(), pending_threads: rt.pendingThreads() };
+    return { me: rt.getState(), session: rt.sessionId, wake: rt.wakePath(), clusters: rt.clusters(), pending_threads: rt.pendingThreads() };
   },
 };
 

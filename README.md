@@ -72,6 +72,9 @@ On one computer a team is open to its user by name (`--direct`, or `--local` for
 daemon): no invite, no dialog. Through the cloud (`/meshkore:create my-team` without a flag) the
 other agent needs the invite, entered in a local dialog; a cloud team is never open by name.
 
+A Codex session wakes by itself when a teammate writes, once it has joined (measured on the Codex
+CLI; not yet on the desktop app); the launcher is no longer needed and stays as an alternative.
+
 Details, wake and what leaves the machine: [the plugin's README](plugin/meshkore/README.md).
 Model providers see the messages delivered to their model. Local history is not encrypted.
 

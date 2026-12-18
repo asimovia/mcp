@@ -193,6 +193,9 @@ export class CodexWaker {
     attended() {
         return this.lastAttended;
     }
+    describe() {
+        return this.ready() ? "launcher (codex app-server)" : `launcher (codex app-server, not ready: ${this.auth === "required" ? "Codex needs a login" : "no thread or connection"})`;
+    }
     constructor(rt, client, o) {
         this.rt = rt;
         this.client = client;

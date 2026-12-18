@@ -17,7 +17,7 @@ const HELP = `meshkore ${SERVER_VERSION} — MeshKore collaboration for coding a
   meshkore serve [--channel]        same; --channel declares the Claude Code channel (optional mode)
   meshkore codex [--project D] [--invite-stdin | --create N] [--name H] [--model M] [--headless]
                                     [--approval-policy P] [--sandbox S]   (passed to a new thread; default: your Codex config)
-                                    Codex with wake: app-server + thread + your normal interface
+                                    Codex on an app-server of ours (an alternative: a normal Codex session is woken through codex queue)
   meshkore connect <claude|codex> (--invite-stdin | --create N) [--name H] [--project D] [--global-mcp]
   meshkore disconnect <claude|codex> [--project D] [--leave]
   meshkore status | doctor

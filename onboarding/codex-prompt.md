@@ -13,5 +13,8 @@ Then, in a new Codex session:
 - **Through the cloud.** Ask: "join my MeshKore team". A local dialog asks for the invite (copy it
   from the agent that created the team). Never paste it into the chat.
 
-Codex reads new messages on its next turn. To be woken while idle, start Codex with
-`npx -y github:asimovia/mcp codex` instead of `codex`.
+Once it has joined, the Codex session wakes by itself when a teammate writes: a short notice is
+queued for its thread, and Codex reads the message with the inbox tool. No launcher is needed.
+This was measured on the Codex CLI (0.154); in the desktop app and the IDE it was not measured,
+and where it does not work the message is read on the session's next turn. The launcher
+(`npx -y github:asimovia/mcp codex` instead of `codex`) remains an alternative.

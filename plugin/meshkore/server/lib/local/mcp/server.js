@@ -15,6 +15,7 @@ import { SERVER_VERSION } from "../../config.js";
 import { Runtime, RuntimeError, controlSocketFor, ancestors } from "../runtime/runtime.js";
 import { ControlServer, call } from "../runtime/control.js";
 import { HookWaker } from "../adapters/claude-hook.js";
+import { CodexQueueWaker } from "../adapters/codex-queue.js";
 import { Store } from "../store/db.js";
 import { projectDir } from "../paths.js";
 import { LOCAL_TOOLS, HOSTED_NAMES, callHosted, toolDefinitions } from "./tools.js";
@@ -110,6 +111,7 @@ export async function serveStdio(o = {}) {
     let rt = null;
     let ctl = null;
     let hook = null;
+    let queue = null;
     const channel = !!o.channel && kind === "claude-code";
     if (!launcher) {
         rt = new Runtime({ project, kind, store });
@@ -133,6 +135,15 @@ export async function serveStdio(o = {}) {
             ctl = null;
         }
         r.start(ctl ? socket : "", "mcp");
+        // Codex without the launcher (with it, this process only proxies and the app-server waker wakes):
+        // a notice through `codex queue`, once the thread id is known.
+        if (kind === "codex") {
+            const q = new CodexQueueWaker(r);
+            queue = q;
+            r.waker = q;
+            r.threadSink = (id) => q.setThread(id, "agent");
+            q.load();
+        }
         if (channel)
             r.waker = new ChannelWaker((method, params) => write({ method, params }), r);
         await r.settle(4000);
@@ -203,7 +214,10 @@ export async function serveStdio(o = {}) {
             case "tools/call": {
                 const name = String(params.name ?? "");
                 const args = params.arguments ?? {};
+                // A Codex client names its thread in each call's `_meta`.
+                queue?.observe(params._meta);
                 const result = proxy ? await call(proxy, "/tool", { name, arguments: args }, 60_000) : await runLocalTool(rt, name, args);
+                queue?.persist();
                 return write({ id, result });
             }
             case "resources/list":

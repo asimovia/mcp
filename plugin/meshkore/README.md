@@ -20,8 +20,8 @@ session from the end of its next turn on; the team summary at start appears from
 
 Then ask Codex: "join the MeshKore team my-team" (a team on this computer: by name, no dialog), or
 "join my MeshKore team" for a cloud team (a dialog asks for the invite).
-Codex sees new messages on its next turn. To have an idle Codex woken when a teammate writes,
-start it with `npx -y github:asimovia/mcp codex` instead of `codex`.
+Once it has joined, a Codex session wakes by itself when a teammate writes: no launcher is
+needed. See "Wake in Codex" below for how, and for what was and was not measured.
 
 ## Use (Claude Code)
 
@@ -73,6 +73,36 @@ answers a tool approval. To hold a peer back, lower its level:
 
 In Codex the plugin adds the same MCP server (send, inbox and status run without asking; the
 rest asks) and no hooks.
+
+## Wake in Codex
+
+When a teammate writes to an idle Codex session, the MeshKore server of that session runs
+`codex queue --thread <id> --message <notice>`. Codex starts a turn with the queued notice, and in
+that turn the agent reads the message with the `inbox` tool.
+
+- The notice is one fixed line: `MeshKore: new message from <peer>. Read it with the MeshKore inbox
+  tool and answer with send (action reply).` It carries the peer's handle and nothing the peer
+  wrote. The message itself arrives only through the inbox, marked as a teammate's text.
+- One notice at a time: no other is queued until the session has read its inbox. The limits on
+  waking (per hour, per peer, cooldown, trust level, exchanges without a person) apply unchanged.
+- The thread id comes from Codex with each tool call, so the session can be woken from its first
+  MeshKore tool call on (joining is one). If a client does not send it, the agent passes it as
+  `thread` to `cluster` create/join or `status` set (the value of `$CODEX_THREAD_ID`).
+- The binary: the Codex process that started the server, else `codex` on PATH, else the desktop
+  app's own copy (macOS: inside `ChatGPT.app`). `MESHKORE_CODEX_BIN` overrides all three.
+- If there is no thread id or no binary, or the command fails, nothing is retried: the message is
+  read on the session's next turn, as before. The `status` tool and
+  `npx -y github:asimovia/mcp doctor` say which path is active (`launcher`, `queue` or `next turn`
+  with the reason).
+
+Measured on codex-cli 0.154 (terminal): the thread id in tool calls, and an idle live session
+starting a turn about ten seconds after the notice is queued. Not measured: the desktop app and
+the IDE extension (their bundled binary has the same `queue` command), Windows and Linux, and a
+notice queued while a turn is running.
+
+The launcher remains an alternative: `npx -y github:asimovia/mcp codex` instead of `codex` runs
+Codex on an app-server of its own and puts the teammate's message straight into the thread, also
+into a turn in progress. With it the queue is not used.
 
 ## What it runs, and what leaves this machine
 

@@ -12,6 +12,9 @@ export function instructions(rt) {
         lines.push(`  Peers online: ${c.peers_online}. Use cluster members for untrusted roster data.`);
     }
     lines.push(RULE);
+    // Codex without the launcher: woken through its queue once the thread id is known.
+    if (rt.kind === "codex" && rt.waker?.announces)
+        lines.push("Codex: to be woken when a peer writes, pass `thread` (the value of $CODEX_THREAD_ID, read with the shell tool) when you create or join a team, unless status already shows wake: queue.");
     lines.push("Tools: cluster, send, inbox, status (plus search_agents, call_agent, list_skills for the public network). New messages and roster changes are attached to tool results.");
     return lines.join("\n");
 }
