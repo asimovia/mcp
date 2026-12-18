@@ -49,7 +49,7 @@ test("Linux: zenity first, then kdialog; the shown invite comes from stdin or a 
 test("no dialog available: null, and the caller's message names the exact terminal command", () => {
   assert.equal(build("linux", "paste", none), null);
   assert.equal(build("linux", "paste", only("zenity"), false), null, "no display");
-  assert.match(CLI_FALLBACK, /meshkore-mcp connect <claude\|codex> --invite-stdin --project <dir>/);
+  assert.match(CLI_FALLBACK, /meshkore connect <claude\|codex> --invite-stdin --project <dir>/);
 });
 
 test("macOS: osascript from stdin; only a valid invite enters a script", () => {

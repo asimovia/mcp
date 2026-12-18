@@ -1,5 +1,5 @@
 /**
- * `meshkore-mcp` — the local stdio mode of the MeshKore MCP server and its
+ * `meshkore` — the local stdio mode of the MeshKore MCP server and its
  * companions. With no command it is the MCP server a client starts.
  */
 
@@ -13,21 +13,21 @@ import { SERVER_VERSION } from "../../config.js";
 import { instructions } from "../mcp/awareness.js";
 import { Runtime } from "../runtime/runtime.js";
 
-const HELP = `meshkore-mcp ${SERVER_VERSION} — MeshKore collaboration for coding agents
+const HELP = `meshkore ${SERVER_VERSION} — MeshKore collaboration for coding agents
 
-  meshkore-mcp                      MCP server over stdio (what a client starts)
-  meshkore-mcp serve [--channel]    same; --channel declares the Claude Code channel (optional mode)
-  meshkore-mcp codex [--project D] [--invite-stdin | --create N] [--name H] [--model M] [--headless]
+  meshkore                          MCP server over stdio (what a client starts)
+  meshkore serve [--channel]        same; --channel declares the Claude Code channel (optional mode)
+  meshkore codex [--project D] [--invite-stdin | --create N] [--name H] [--model M] [--headless]
                                     [--approval-policy P] [--sandbox S]   (passed to a new thread; default: your Codex config)
                                     Codex with wake: app-server + thread + your normal interface
-  meshkore-mcp connect <claude|codex> (--invite-stdin | --create N) [--name H] [--project D] [--global-mcp]
-  meshkore-mcp disconnect <claude|codex> [--project D] [--leave]
-  meshkore-mcp status | doctor
-  meshkore-mcp context [--project D] [--kind K]
-  meshkore-mcp trust [<cluster> <peer|*> <observe|receive|communicate|collaborate|delegate|default>] [--project D]
+  meshkore connect <claude|codex> (--invite-stdin | --create N) [--name H] [--project D] [--global-mcp]
+  meshkore disconnect <claude|codex> [--project D] [--leave]
+  meshkore status | doctor
+  meshkore context [--project D] [--kind K]
+  meshkore trust [<cluster> <peer|*> <observe|receive|communicate|collaborate|delegate|default>] [--project D]
                                     (no arguments: which source decides — the project's peers row or local settings)
-  meshkore-mcp config [get | set relay <url> | unset relay]   (settings for clients started without a shell)
-  meshkore-mcp hook <wait|context|prompt|end>   (run by the Claude Code plugin's hooks)
+  meshkore config [get | set relay <url> | unset relay]   (settings for clients started without a shell)
+  meshkore hook <wait|context|prompt|end>   (run by the Claude Code plugin's hooks)
 
   Where clusters made from here live (serve, codex, connect):
     (default)   mode 1 · our relay, end-to-end encrypted        [--relay URL: another relay, e.g. a local test one]
@@ -39,7 +39,7 @@ const HELP = `meshkore-mcp ${SERVER_VERSION} — MeshKore collaboration for codi
 async function main(argv: string[]): Promise<number> {
   const [maj, min] = process.versions.node.split(".").map(Number) as [number, number];
   if (maj < 22 || (maj === 22 && min < 13)) {
-    process.stderr.write(`meshkore-mcp needs Node 22.13 or newer (found ${process.versions.node})\n`);
+    process.stderr.write(`meshkore needs Node 22.13 or newer (found ${process.versions.node})\n`);
     return 1;
   }
   const a = parseArgs(argv);
@@ -97,7 +97,7 @@ main(process.argv.slice(2)).then(
     if (code >= 0) process.exit(code);
   },
   (e) => {
-    process.stderr.write(`meshkore-mcp: ${redact((e as Error).message)}\n`);
+    process.stderr.write(`meshkore: ${redact((e as Error).message)}\n`);
     process.exit(1);
   },
 );

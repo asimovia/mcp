@@ -1,5 +1,5 @@
 /**
- * The local MCP server over stdio — `meshkore-mcp` with no arguments.
+ * The local MCP server over stdio — `meshkore` with no arguments.
  *
  * The client starts it, so it lives exactly as long as the session: it holds
  * the runtime (cluster links, durable inbox and outbox) for that session.

@@ -167,7 +167,7 @@ export async function connect(a: Args): Promise<number> {
   const client = a._[1];
   const project = projectDir(flag(a, "project"));
   if (client !== "claude" && client !== "codex") {
-    out("usage: meshkore-mcp connect <claude|codex> (--invite-stdin | --create <name>) [--name <handle>] [--project <dir>]");
+    out("usage: meshkore connect <claude|codex> (--invite-stdin | --create <name>) [--name <handle>] [--project <dir>]");
     return 1;
   }
   const kind = client === "claude" ? "claude-code" : "codex";
@@ -176,7 +176,7 @@ export async function connect(a: Args): Promise<number> {
   if (r.invite) out(`invite for the other agents (secret): ${r.invite}`);
   if (client === "claude") {
     const changed = wireClaude(project);
-    out(changed.length ? `wired: ${changed.join(", ")} (backed up; undo with: meshkore-mcp disconnect claude --project ${project})` : "already wired");
+    out(changed.length ? `wired: ${changed.join(", ")} (backed up; undo with: meshkore disconnect claude --project ${project})` : "already wired");
     out(`start: cd ${project} && claude   (Claude Code asks once to approve the project's MCP server)`);
     out("people without a terminal: install the plugin with /plugin instead (see plugin/README.md)");
   } else {
@@ -193,7 +193,7 @@ export async function connect(a: Args): Promise<number> {
         out(`added the MCP server to ${cfg} (backed up)`);
       }
     }
-    out(`start: meshkore-mcp codex --project ${project}   (Codex with wake; standalone Codex requires separate MCP configuration)`);
+    out(`start: meshkore codex --project ${project}   (Codex with wake; standalone Codex requires separate MCP configuration)`);
   }
   return 0;
 }
@@ -202,7 +202,7 @@ export async function disconnect(a: Args): Promise<number> {
   const client = a._[1];
   const project = projectDir(flag(a, "project"));
   if (client !== "claude" && client !== "codex") {
-    out("usage: meshkore-mcp disconnect <claude|codex> [--project <dir>] [--leave]");
+    out("usage: meshkore disconnect <claude|codex> [--project <dir>] [--leave]");
     return 1;
   }
   const store = new Store();
@@ -278,7 +278,7 @@ export function trust(a: Args): number {
   const project = projectDir(flag(a, "project"));
   const source = readPeersRow(project);
   if (!cluster) {
-    // `meshkore-mcp trust [--project D]`: which source is active, and what it says.
+    // `meshkore trust [--project D]`: which source is active, and what it says.
     out(describeSource(source, project));
     if (source.row) out(JSON.stringify(source.row, null, 2));
     else {
@@ -290,7 +290,7 @@ export function trust(a: Args): number {
     return 0;
   }
   if (!peer || !level || (level !== "default" && !isTrustLevel(level))) {
-    out(`usage: meshkore-mcp trust [<cluster> <peer|*> <${TRUST_LEVELS.join("|")}|default>] [--project <dir>]`);
+    out(`usage: meshkore trust [<cluster> <peer|*> <${TRUST_LEVELS.join("|")}|default>] [--project <dir>]`);
     return 1;
   }
   const s = new Store();
@@ -302,7 +302,7 @@ export function trust(a: Args): number {
   return 0;
 }
 
-/** `meshkore-mcp config [get | set relay <url> | unset relay]`: the state directory's config.json. */
+/** `meshkore config [get | set relay <url> | unset relay]`: the state directory's config.json. */
 export function configCmd(a: Args): number {
   const [, op, key, value] = a._;
   const file = join(stateDir(), "config.json");
@@ -312,7 +312,7 @@ export function configCmd(a: Args): number {
     return 0;
   }
   if (key !== "relay" || (op === "set" && !value) || (op !== "set" && op !== "unset")) {
-    out("usage: meshkore-mcp config [get | set relay <url> | unset relay]");
+    out("usage: meshkore config [get | set relay <url> | unset relay]");
     return 1;
   }
   const next = { ...cur };

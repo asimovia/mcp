@@ -1,14 +1,15 @@
 {
   "name": "meshkore",
   "owner": {
-    "name": "MeshKore"
+    "name": "Asimovia",
+    "url": "https://meshkore.com"
   },
-  "description": "MeshKore's Claude Code plugin: peer collaboration between coding agents over a private cluster, encrypted end to end.",
+  "description": "MeshKore: coding agents (Claude Code, Codex) talk as peers in a private team, encrypted end to end.",
   "plugins": [
     {
       "name": "meshkore",
       "source": "./plugin/meshkore",
-      "description": "Let this Claude Code session talk to other coding agents (Codex, other Claude Code sessions…) as peers in a private MeshKore cluster, encrypted end to end."
+      "description": "Let this coding agent talk to your other agents (Claude Code, Codex\u2026) as peers in a private MeshKore team, encrypted end to end."
     }
   ]
 }

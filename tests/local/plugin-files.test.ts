@@ -66,7 +66,7 @@ test("the plugin's compiled modules match the sources (run npm run build:local)"
 test("the plugin entry runs under plain node (no tsx)", () => {
   const r = spawnSync(process.execPath, [join(PLUGIN, "server/meshkore-mcp.mjs"), "--help"], { encoding: "utf8" });
   assert.equal(r.status, 0, r.stderr);
-  assert.match(r.stdout, /meshkore-mcp .* MeshKore collaboration/);
+  assert.match(r.stdout, /meshkore .* MeshKore collaboration/);
 });
 
 test("the plugin's options reach the code: relay and home from CLAUDE_PLUGIN_OPTION_*, empty means default", () => {
@@ -88,4 +88,35 @@ test("the marketplace lists the plugin with a description (claude plugin validat
   const mk = JSON.parse(readFileSync(join(ROOT, ".claude-plugin/marketplace.json"), "utf8"));
   assert.ok(typeof mk.description === "string" && mk.description.length > 20);
   assert.equal(mk.plugins[0].source, "./plugin/meshkore");
+});
+
+test("the plugin options ignore a placeholder a client left unexpanded (Codex does not expand ${user_config.*})", () => {
+  const e: Record<string, string | undefined> = { ...process.env, CLAUDE_PLUGIN_OPTION_RELAY: "${user_config.relay}", CLAUDE_PLUGIN_OPTION_HOME: "${user_config.home}" };
+  delete e.MESHKORE_RELAY;
+  delete e.MESHKORE_HOME;
+  const r = JSON.parse(spawnSync(process.execPath, [join(PLUGIN, "server/meshkore-mcp.mjs"), "config", "get"], { encoding: "utf8", env: e }).stdout);
+  assert.equal(r.effective_relay, "https://api.meshkore.com");
+  assert.ok(!r.file.includes("${"), r.file);
+});
+
+test("one version everywhere: package, server, both plugin manifests, and the npm package Codex runs", async () => {
+  const pkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8"));
+  const { SERVER_VERSION } = await import("../../src/config.js");
+  const claude = JSON.parse(readFileSync(join(PLUGIN, ".claude-plugin/plugin.json"), "utf8"));
+  const codex = JSON.parse(readFileSync(join(PLUGIN, ".codex-plugin/plugin.json"), "utf8"));
+  assert.equal(SERVER_VERSION, pkg.version);
+  assert.equal(claude.version, pkg.version);
+  assert.equal(codex.version, pkg.version);
+  assert.deepEqual(Object.keys(pkg.bin), ["meshkore"]); // one bin, so `npx @meshkore/mcp` knows what to run
+  const srv = JSON.parse(readFileSync(join(PLUGIN, codex.mcpServers), "utf8")).mcpServers.meshkore;
+  assert.equal(srv.command, "npx");
+  assert.deepEqual(srv.args, ["-y", `${pkg.name}@${pkg.version}`]);
+});
+
+test("the Codex plugin uses no ${...} placeholders and no Claude hooks (Codex expands neither; measured on codex-cli 0.154)", () => {
+  const codex = JSON.parse(readFileSync(join(PLUGIN, ".codex-plugin/plugin.json"), "utf8"));
+  for (const f of [codex.mcpServers, codex.hooks]) assert.ok(!readFileSync(join(PLUGIN, f), "utf8").includes("${"), f);
+  assert.deepEqual(JSON.parse(readFileSync(join(PLUGIN, codex.hooks), "utf8")).hooks, {});
+  // No cwd: Codex then starts the server in the session's folder, which is the project.
+  assert.equal(JSON.parse(readFileSync(join(PLUGIN, codex.mcpServers), "utf8")).mcpServers.meshkore.cwd, undefined);
 });

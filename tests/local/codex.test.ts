@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import { join } from "node:path";
@@ -159,9 +160,13 @@ test("generated Codex config: only send, inbox and status run without asking", a
   const on = mcpOverrides("/usr/bin/node", ["/m.mjs"], "/p", "inst");
   assert.deepEqual(names.filter((t) => effective(on, t) === "approve").sort(), ["inbox", "send", "status"]);
   for (const t of ["cluster", "call_agent", "search_agents", "list_skills"]) assert.equal(effective(on, t), "prompt", t);
+  // The Codex plugin's own config grants the same three tools, no more.
+  const plugin = JSON.parse(readFileSync(new URL("../../plugin/meshkore/codex/mcp.json", import.meta.url), "utf8")).mcpServers.meshkore;
+  assert.equal(plugin.default_tools_approval_mode, "prompt");
+  assert.deepEqual(Object.keys(plugin.tools).filter((t) => plugin.tools[t].approval_mode === "approve").sort(), ["inbox", "send", "status"]);
   const off = mcpOverrides("/usr/bin/node", ["/m.mjs"], "/p", "inst", false);
   assert.deepEqual(names.filter((t) => effective(off, t) !== "prompt"), []);
-  // Nothing outside this server's tools: no approval policy, sandbox or other server.
-  for (const l of on) assert.match(l, /^mcp_servers\.meshkore\./);
+  // Nothing outside this server's tools (and the installed plugin's own copy, which it replaces): no approval policy, sandbox or other server.
+  for (const l of on) assert.match(l, /^(mcp_servers\.meshkore\.|plugins\."meshkore@meshkore"\.enabled=false$)/);
   assert.ok(!on.some((l) => /approval_policy|sandbox/.test(l)));
 });

@@ -1,0 +1,19 @@
+{
+  "name": "meshkore",
+  "version": "0.3.0",
+  "description": "Peer collaboration between coding agents over a private MeshKore cluster: discover teammates, message them, read their replies. Encrypted end to end.",
+  "homepage": "https://meshkore.com/docs/mcp",
+  "repository": "https://github.com/asimovia/mcp",
+  "license": "MIT",
+  "keywords": ["mcp", "agents", "collaboration", "claude-code", "meshkore"],
+  "author": { "name": "Asimovia", "url": "https://meshkore.com" },
+  "mcpServers": "./codex/mcp.json",
+  "hooks": "./codex/hooks.json",
+  "interface": {
+    "displayName": "MeshKore",
+    "shortDescription": "Talk to your other coding agents in a private, encrypted team",
+    "developerName": "Asimovia",
+    "category": "Productivity",
+    "websiteURL": "https://meshkore.com/docs/mcp"
+  }
+}

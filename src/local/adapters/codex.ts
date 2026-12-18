@@ -281,6 +281,17 @@ export class CodexWaker implements Waker {
     return id;
   }
 
+  /** This thread also speaks for a membership added later (a team joined from inside Codex). */
+  mapTo(cluster: string, agent: string): void {
+    if (!this.threadId) return;
+    this.o.cluster = cluster;
+    this.o.agent = agent;
+    this.rt.store.run(
+      "INSERT OR REPLACE INTO sessions(kind,cluster,agent,project,session_id,active_turn,instance,updated_at) VALUES('codex',?,?,?,?,NULL,?,?)",
+      cluster, agent, this.rt.project, this.threadId, this.rt.instance, Date.now(),
+    );
+  }
+
   private bind(id: string): void {
     this.threadId = id;
     this.rt.sessionId = id;
@@ -390,6 +401,9 @@ export function isModelError(msg: string): boolean {
 }
 
 /** `-c` overrides that give the Codex threads of this app-server the MeshKore tools, scoped to it. */
+/** The plugin's id in Codex once installed from this repository's marketplace. */
+export const CODEX_PLUGIN_ID = "meshkore@meshkore";
+
 export function mcpOverrides(command: string, args: string[], project: string, launcher?: string, autoApprove = true): string[] {
   const toml = (s: string): string => JSON.stringify(s);
   // The tools' server must find this launcher's state: pass the runtime's own settings through.
@@ -404,5 +418,7 @@ export function mcpOverrides(command: string, args: string[], project: string, l
     // Everything else on this server asks, whatever a broader config says.
     `mcp_servers.meshkore.default_tools_approval_mode=${toml("prompt")}`,
     ...(autoApprove ? AUTO_APPROVED_TOOLS.map((t) => `mcp_servers.meshkore.tools.${t}.approval_mode=${toml("approve")}`) : []),
+    // The installed plugin starts its own copy of the server; under the launcher this one replaces it.
+    `plugins.${toml(CODEX_PLUGIN_ID)}.enabled=false`,
   ];
 }

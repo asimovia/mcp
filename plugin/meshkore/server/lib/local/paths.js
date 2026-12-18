@@ -8,7 +8,7 @@ import { isAbsolute, join } from "node:path";
 import { createHash } from "node:crypto";
 export function stateDir() {
     // The plugin's "home" option (Claude Code sets it for the MCP server and the hooks) counts when the environment has none.
-    const env = process.env.MESHKORE_HOME || process.env.CLAUDE_PLUGIN_OPTION_HOME;
+    const env = process.env.MESHKORE_HOME || pluginOption("HOME");
     let dir;
     if (env && env.trim())
         dir = env.trim();
@@ -69,4 +69,13 @@ export function projectDir(explicit) {
     catch {
         return p;
     }
+}
+/**
+ * A plugin option from the client (CLAUDE_PLUGIN_OPTION_<NAME>). Empty means unset, and so does a
+ * placeholder the client left unexpanded (`${user_config.x}`, e.g. a client that does not support
+ * plugin options): it must never become a path or a URL.
+ */
+export function pluginOption(name) {
+    const v = process.env[`CLAUDE_PLUGIN_OPTION_${name}`]?.trim();
+    return v && !v.includes("${") ? v : undefined;
 }

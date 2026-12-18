@@ -1,9 +1,9 @@
 {
   "name": "@meshkore/mcp",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
-  "description": "Model Context Protocol server for the MeshKore agent network \u2014 hosted discovery, and a local stdio mode that lets coding agents collaborate as peers in private clusters.",
+  "description": "MeshKore collaboration for coding agents: Claude Code, Codex and others talk as peers in a private, end-to-end encrypted cluster. Also the MeshKore network's MCP server.",
   "license": "MIT",
   "homepage": "https://meshkore.com/docs/mcp",
   "repository": {
@@ -17,9 +17,10 @@
     "mcp",
     "model-context-protocol",
     "meshkore",
+    "codex",
+    "claude-code",
     "ai-agents",
-    "a2a",
-    "agent-discovery"
+    "agent-collaboration"
   ],
   "engines": {
     "node": ">=22.13"
@@ -32,7 +33,8 @@
     "test": "node --import tsx --test --test-timeout=30000 'tests/**/*.test.ts'",
     "check": "npm run typecheck && npm test",
     "vectors": "tsx scripts/collab-vectors.ts",
-    "build:local": "node scripts/build-local.mjs"
+    "build:local": "node scripts/build-local.mjs",
+    "prepack": "npm run build:local"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20250101.0",
@@ -43,7 +45,7 @@
     "wrangler": "^3.90.0"
   },
   "bin": {
-    "meshkore-mcp": "dist/meshkore-mcp.mjs"
+    "meshkore": "dist/meshkore-mcp.mjs"
   },
   "files": [
     "dist/meshkore-mcp.mjs",

@@ -1,4 +1,5 @@
 /** The one HTTP call a cluster needs: creating it. Everything else is the socket. */
+import { pluginOption } from "../paths.js";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { checkFile, stateDir } from "../paths.js";
@@ -6,7 +7,7 @@ export const DEFAULT_RELAY = "https://api.meshkore.com";
 /**
  * `config.json` in the state directory: settings for clients that start this
  * process without a shell (the Claude desktop app), e.g. {"relay": "http://127.0.0.1:18787"}.
- * The environment (MESHKORE_RELAY, then the plugin's "relay" option) wins over it. Written by `meshkore-mcp config set relay <url>`.
+ * The environment (MESHKORE_RELAY, then the plugin's "relay" option) wins over it. Written by `meshkore config set relay <url>`.
  */
 export function stateConfig() {
     try {
@@ -22,7 +23,7 @@ export function stateConfig() {
     }
 }
 export function relayBase(explicit) {
-    const base = (explicit || process.env.MESHKORE_RELAY || process.env.CLAUDE_PLUGIN_OPTION_RELAY || stateConfig().relay || DEFAULT_RELAY).replace(/\/+$/, "");
+    const base = (explicit || process.env.MESHKORE_RELAY || pluginOption("RELAY") || stateConfig().relay || DEFAULT_RELAY).replace(/\/+$/, "");
     if (base.startsWith("unix:/"))
         return base;
     const u = new URL(base);

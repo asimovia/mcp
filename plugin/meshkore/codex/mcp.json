@@ -1,0 +1,17 @@
+{
+  "mcpServers": {
+    "meshkore": {
+      "command": "npx",
+      "args": ["-y", "@meshkore/mcp@0.3.0"],
+      "env": { "MESHKORE_KIND": "codex" },
+      "env_vars": ["MESHKORE_HOME", "MESHKORE_RELAY"],
+      "startup_timeout_sec": 90,
+      "default_tools_approval_mode": "prompt",
+      "tools": {
+        "send": { "approval_mode": "approve" },
+        "inbox": { "approval_mode": "approve" },
+        "status": { "approval_mode": "approve" }
+      }
+    }
+  }
+}

@@ -1,5 +1,5 @@
 /**
- * `meshkore-mcp codex` — the Codex launcher. Starts (or reuses) this
+ * `meshkore codex` — the Codex launcher. Starts (or reuses) this
  * project's app-server, holds the runtime for the Codex identity, maps the
  * thread, and attaches the person's normal interface with `codex --remote`.
  * `--headless` keeps it running without the interface (automation, tests).
@@ -45,12 +45,7 @@ export async function launchCodex(a: Args): Promise<number> {
   }
   await rt.settle(6000);
   const m = [...rt.members.values()][0];
-  if (!m) {
-    say("this project's Codex identity is not in any cluster: pass --invite-stdin (or --create <name>), or run `meshkore-mcp connect codex` first");
-    rt.stop();
-    ctl.close();
-    return 1;
-  }
+  if (!m) say("not in a MeshKore team yet. In Codex, ask: \"join my MeshKore team\" (a dialog asks for the invite) or \"create a MeshKore team\".");
   const sock = appServerSocket(project + ":" + rt.instance);
   say(autoApprove
     ? `MeshKore tools Codex runs without asking: ${AUTO_APPROVED_TOOLS.join(", ")} (messages in your private cluster). cluster, search_agents, call_agent, list_skills, commands and edits still ask. --tool-approval prompt: ask for all.`
@@ -68,7 +63,7 @@ export async function launchCodex(a: Args): Promise<number> {
   let stopping = false;
   const wire = async (client: AppServerClient): Promise<CodexWaker> => {
     const w = new CodexWaker(rt, client, {
-      model, cwd: project, cluster: m.cluster, agent: m.agent,
+      model, cwd: project, cluster: m?.cluster ?? "", agent: m?.agent ?? "",
       approvalPolicy: flag(a, "approval-policy"), sandbox: flag(a, "sandbox"),
       onProblem: (text) => say(text),
     });
@@ -93,7 +88,17 @@ export async function launchCodex(a: Args): Promise<number> {
     return w;
   };
   const waker = await wire(server.client);
-  say(`Codex is in cluster ${m.row.name ?? m.cluster} as "${m.agent}" · thread ${waker.threadId} · auth ${waker.auth} · app-server unix://${sock}`);
+  // A team joined or created from inside Codex: map this thread to it too.
+  const mapped = new Set(m ? [m.cluster] : []);
+  const mapNew = (): void => {
+    for (const x of rt.members.values()) if (!mapped.has(x.cluster)) {
+      mapped.add(x.cluster);
+      waker.mapTo(x.cluster, x.agent);
+      say(`Codex joined ${x.row.name ?? x.cluster} as "${x.agent}"`);
+    }
+  };
+  setInterval(mapNew, 1000).unref();
+  say(m ? `Codex is in cluster ${m.row.name ?? m.cluster} as "${m.agent}" · thread ${waker.threadId} · auth ${waker.auth}` : `thread ${waker.threadId} · auth ${waker.auth}`);
   if (waker.auth === "required") say("Codex needs a login: run `codex login` (a person must do this)");
 
   const stop = async (code: number): Promise<never> => {

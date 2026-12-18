@@ -23,8 +23,8 @@ export interface DialogCommand {
 }
 
 export const CLI_FALLBACK =
-  "Use local CLI setup on this platform: `meshkore-mcp connect <claude|codex> --invite-stdin --project <dir>` " +
-  "(paste the invite, then Ctrl-D) to join, or `meshkore-mcp connect <claude|codex> --create <name> --project <dir>` to open a cluster";
+  "Use local CLI setup on this platform: `meshkore connect <claude|codex> --invite-stdin --project <dir>` " +
+  "(paste the invite, then Ctrl-D) to join, or `meshkore connect <claude|codex> --create <name> --project <dir>` to open a cluster";
 
 const PASTE_PROMPT = "Paste the private invite to join this session.";
 const SHOW_PROMPT = "Copy this secret into the other agent's MeshKore dialog. Keep it out of chat.";
