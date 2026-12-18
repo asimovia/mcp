@@ -133,6 +133,24 @@ test("the launcher starts an app-server through the codex binary, with the MCP s
   cleanup.push(() => again.client.close());
   assert.equal(again.child, null);
   const o = mcpOverrides("/usr/bin/node", ["/a b/m.mjs"], "/p");
-  assert.ok(!o.some((v) => v.includes("approval_mode")));
   assert.deepEqual(o[1], 'mcp_servers.meshkore.args=["/a b/m.mjs"]');
+});
+
+test("generated Codex config: only send, inbox and status run without asking", async () => {
+  const { LOCAL_TOOLS, HOSTED_TOOLS } = await import("../../src/local/mcp/tools.js");
+  const names = [...LOCAL_TOOLS.map((t) => t.name), ...HOSTED_TOOLS.map((t) => t.name)];
+  for (const must of ["send", "inbox", "status", "cluster", "call_agent", "search_agents", "list_skills"]) assert.ok(names.includes(must), must);
+  /** The approval Codex applies to one tool of this server, read from the -c lines as Codex resolves them. */
+  const effective = (cfg: string[], tool: string): string => {
+    const kv = new Map(cfg.filter((l) => l.includes("approval_mode")).map((l) => { const i = l.indexOf("="); return [l.slice(0, i), JSON.parse(l.slice(i + 1)) as unknown]; }));
+    return String(kv.get(`mcp_servers.meshkore.tools.${tool}.approval_mode`) ?? kv.get("mcp_servers.meshkore.default_tools_approval_mode") ?? "prompt");
+  };
+  const on = mcpOverrides("/usr/bin/node", ["/m.mjs"], "/p", "inst");
+  assert.deepEqual(names.filter((t) => effective(on, t) === "approve").sort(), ["inbox", "send", "status"]);
+  for (const t of ["cluster", "call_agent", "search_agents", "list_skills"]) assert.equal(effective(on, t), "prompt", t);
+  const off = mcpOverrides("/usr/bin/node", ["/m.mjs"], "/p", "inst", false);
+  assert.deepEqual(names.filter((t) => effective(off, t) !== "prompt"), []);
+  // Nothing outside this server's tools: no approval policy, sandbox or other server.
+  for (const l of on) assert.match(l, /^mcp_servers\.meshkore\./);
+  assert.ok(!on.some((l) => /approval_policy|sandbox/.test(l)));
 });

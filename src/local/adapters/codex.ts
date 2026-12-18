@@ -136,18 +136,38 @@ export async function ensureAppServer(
     }
     await new Promise((r) => setTimeout(r, 100));
   }
-  stopAppServer(child);
+  await stopAppServer(child);
   throw new Error("codex app-server did not open its socket");
 }
 
 /** Stop an app-server this process started, with everything it forked. */
-export function stopAppServer(child: ChildProcess | null): void {
-  if (!child?.pid || child.exitCode !== null) return;
+export async function stopAppServer(child: ChildProcess | null, graceMs = 3000): Promise<void> {
+  if (!child?.pid) return;
+  if (platform() === "win32") return void child.kill();
+  const group = -child.pid;
+  const alive = (): boolean => {
+    try {
+      process.kill(group, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  if (!alive()) return;
   try {
-    if (platform() !== "win32") process.kill(-child.pid, "SIGTERM");
-    else child.kill();
+    process.kill(group, "SIGTERM");
   } catch {
-    child.kill();
+    return;
+  }
+  // Measured: the native server can outlive SIGTERM by seconds while a turn is open.
+  const end = Date.now() + graceMs;
+  while (alive() && Date.now() < end) await new Promise((r) => setTimeout(r, 100));
+  if (alive()) {
+    try {
+      process.kill(group, "SIGKILL");
+    } catch {
+      /* gone */
+    }
   }
 }
 
@@ -306,8 +326,23 @@ export class CodexWaker implements Waker {
   }
 }
 
+/**
+ * The MeshKore tools Codex may run without asking, when the launcher is in its default mode.
+ *
+ * Why these and only these: Codex asks before every MCP tool call (measured), so
+ * without an exception a teammate's question to an unattended Codex can never be
+ * answered — the core of the feature. `send`, `inbox` and `status` only exchange
+ * messages and state inside the person's own private cluster, already bounded by
+ * trust levels and rate limits. `cluster` (create, join, leave, reconnect) changes
+ * memberships, and `search_agents`, `call_agent`, `list_skills` reach the public
+ * network (`call_agent` can spend money): those keep Codex's confirmation, and so
+ * do every shell command, file edit and other MCP server. `--tool-approval prompt`
+ * removes the exception.
+ */
+export const AUTO_APPROVED_TOOLS = ["send", "inbox", "status"] as const;
+
 /** `-c` overrides that give the Codex threads of this app-server the MeshKore tools, scoped to it. */
-export function mcpOverrides(command: string, args: string[], project: string, launcher?: string): string[] {
+export function mcpOverrides(command: string, args: string[], project: string, launcher?: string, autoApprove = true): string[] {
   const toml = (s: string): string => JSON.stringify(s);
   // The tools' server must find this launcher's state: pass the runtime's own settings through.
   const pass = ["MESHKORE_HOME", "MESHKORE_RELAY", "MESHKORE_SECRETS", "MESHKORE_HOSTED_MCP"]
@@ -318,5 +353,8 @@ export function mcpOverrides(command: string, args: string[], project: string, l
     `mcp_servers.meshkore.command=${toml(command)}`,
     `mcp_servers.meshkore.args=[${args.map(toml).join(",")}]`,
     `mcp_servers.meshkore.env={MESHKORE_KIND=${toml("codex")},MESHKORE_PROJECT=${toml(project)}${pass}}`,
+    // Everything else on this server asks, whatever a broader config says.
+    `mcp_servers.meshkore.default_tools_approval_mode=${toml("prompt")}`,
+    ...(autoApprove ? AUTO_APPROVED_TOOLS.map((t) => `mcp_servers.meshkore.tools.${t}.approval_mode=${toml("approve")}`) : []),
   ];
 }

@@ -10,7 +10,7 @@ import { spawn } from "node:child_process";
 import { ControlServer } from "../runtime/control.js";
 import { Runtime, controlSocketFor } from "../runtime/runtime.js";
 import { attachControl } from "../mcp/server.js";
-import { appServerSocket, ensureAppServer, mcpOverrides, stopAppServer, CodexWaker, type AppServerClient } from "../adapters/codex.js";
+import { AUTO_APPROVED_TOOLS, appServerSocket, ensureAppServer, mcpOverrides, stopAppServer, CodexWaker, type AppServerClient } from "../adapters/codex.js";
 import { projectDir } from "../paths.js";
 import { log, redact } from "../log.js";
 import { flag, type Args } from "./args.js";
@@ -22,7 +22,9 @@ export async function launchCodex(a: Args): Promise<number> {
   const codexBin = flag(a, "codex-bin") ?? process.env.MESHKORE_CODEX_BIN ?? "codex";
   const model = flag(a, "model") ?? process.env.MESHKORE_CODEX_MODEL;
   const headless = a.flags.headless === true;
-  if (a.flags["tool-approval"]) throw new Error("Configure tool approvals in the host");
+  const approval = flag(a, "tool-approval") ?? "approve";
+  if (approval !== "approve" && approval !== "prompt") throw new Error("--tool-approval is approve or prompt");
+  const autoApprove = approval === "approve";
   const rt = new Runtime({ project, kind: "codex" });
   const ctlPath = controlSocketFor(rt.instance);
   const ctl = new ControlServer(ctlPath);
@@ -50,10 +52,13 @@ export async function launchCodex(a: Args): Promise<number> {
     return 1;
   }
   const sock = appServerSocket(project + ":" + rt.instance);
+  say(autoApprove
+    ? `MeshKore tools Codex runs without asking: ${AUTO_APPROVED_TOOLS.join(", ")} (messages in your private cluster). cluster, search_agents, call_agent, list_skills, commands and edits still ask. --tool-approval prompt: ask for all.`
+    : "every MeshKore tool asks for confirmation (--tool-approval prompt); a teammate's message is answered only when you approve the reply");
   const self = process.argv[1] as string;
   let server: Awaited<ReturnType<typeof ensureAppServer>>;
   try {
-    server = await ensureAppServer(sock, { codexBin, config: mcpOverrides(process.execPath, [self], project, rt.instance) });
+    server = await ensureAppServer(sock, { codexBin, config: mcpOverrides(process.execPath, [self], project, rt.instance, autoApprove) });
   } catch (e) {
     say(`could not start codex app-server: ${(e as Error).message}`);
     rt.stop();
@@ -74,7 +79,7 @@ export async function launchCodex(a: Args): Promise<number> {
       say("lost the app-server; reconnecting");
       const retry = async (): Promise<void> => {
         try {
-          server = await ensureAppServer(sock, { codexBin, config: mcpOverrides(process.execPath, [self], project, rt.instance) });
+          server = await ensureAppServer(sock, { codexBin, config: mcpOverrides(process.execPath, [self], project, rt.instance, autoApprove) });
           await wire(server.client);
         } catch (e) {
           log("warn", "app-server reconnect failed", { err: (e as Error).message });
@@ -90,20 +95,21 @@ export async function launchCodex(a: Args): Promise<number> {
   say(`Codex is in cluster ${m.row.name ?? m.cluster} as "${m.agent}" · thread ${waker.threadId} · auth ${waker.auth} · app-server unix://${sock}`);
   if (waker.auth === "required") say("Codex needs a login: run `codex login` (a person must do this)");
 
-  const stop = (code: number): never => {
+  const stop = async (code: number): Promise<never> => {
+    if (stopping) return new Promise<never>(() => undefined);
     stopping = true;
     try {
       server.client.close();
     } catch {
       /* closed */
     }
-    stopAppServer(server.child);
+    await stopAppServer(server.child);
     rt.stop();
     ctl.close();
     process.exit(code);
   };
-  process.on("SIGINT", () => stop(0));
-  process.on("SIGTERM", () => stop(0));
+  process.on("SIGINT", () => void stop(0));
+  process.on("SIGTERM", () => void stop(0));
 
   if (headless) {
     say(`headless; attach an interface with: codex resume ${waker.threadId} --remote unix://${sock}`);
@@ -112,7 +118,7 @@ export async function launchCodex(a: Args): Promise<number> {
   const tui = spawn(codexBin, ["resume", waker.threadId as string, "--remote", `unix://${sock}`, "-C", project], { stdio: "inherit" });
   return new Promise<number>((resolve) => {
     tui.on("exit", (code) => {
-      stop(code ?? 0);
+      void stop(code ?? 0);
       resolve(code ?? 0);
     });
   });
