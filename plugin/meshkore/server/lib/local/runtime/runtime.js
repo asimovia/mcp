@@ -85,6 +85,8 @@ export class RuntimeError extends Error {
         this.code = code;
     }
 }
+/** Said with a refused recipient: how a peer that has not joined yet gets into the team. */
+export const MISSING_PEER = " A peer that has not joined yet: Codex on this computer, bring it in with the cluster tool (action bring, client codex); any other client, or another computer, only the person can bring in. Do not open or drive other applications.";
 /** A handle: the only shape a peer name is accepted in, anywhere. */
 export const NAME = /^[a-z0-9][a-z0-9_.-]{0,62}$/;
 /** How long a renamed session waits before it connects under its new handle. */
@@ -157,6 +159,8 @@ export class Runtime extends EventEmitter {
     pumping = false;
     lastPurge = 0;
     stopped = false;
+    /** The one team a managed agent's runtime is bound to, or null for a session's runtime. */
+    only;
     constructor(o = {}) {
         super();
         this.project = projectDir(o.project);
@@ -168,6 +172,7 @@ export class Runtime extends EventEmitter {
         this.timing = { ...DEFAULT_TIMING, ...(o.timing ?? {}) };
         this.linkTiming = o.linkTiming ?? {};
         this.transport = o.transport ?? defaultTransport();
+        this.only = o.only ?? null;
         // Mode 3 never needs (or reads) a relay address.
         this.relay = this.transport === "direct" ? DIRECT : relayBase(o.relay);
         if (o.sessionId) {
@@ -201,7 +206,7 @@ export class Runtime extends EventEmitter {
             started_at: Date.now(),
         });
         this.pruneNamed();
-        const rows = this.store.memberships(this.project, this.kind);
+        const rows = this.store.memberships(this.project, this.kind).filter((r) => !this.only || r.cluster === this.only);
         for (const cluster of new Set(rows.map((r) => r.cluster))) {
             const row = this.takeIdentity(rows.filter((r) => r.cluster === cluster));
             if (row)
@@ -211,6 +216,20 @@ export class Runtime extends EventEmitter {
             this.sessionName = null;
         this.sweeper = setInterval(() => this.sweep(), this.timing.sweepMs);
         this.sweeper.unref();
+    }
+    /**
+     * Take an identity in one team of this project that this process is not in yet: the team named
+     * (exact id, and where it lives), which another session of the project entered after this one
+     * started. No other stored membership is entered. True when this process is now in it.
+     */
+    adopt(cluster, transport) {
+        if (this.only && cluster !== this.only)
+            return false;
+        if (this.members.has(cluster))
+            return true;
+        const rows = this.store.memberships(this.project, this.kind).filter((r) => r.cluster === cluster && transportOf(r.relay) === transport);
+        const row = this.takeIdentity(rows);
+        return !!row && !!this.connect(row);
     }
     /** A named identity no session took for a long time is forgotten, with its keys. */
     pruneNamed() {
@@ -466,6 +485,9 @@ export class Runtime extends EventEmitter {
     }
     /** Name this session: its handle becomes `<client>-<project>-<name>` in every team it is in. */
     setName(raw) {
+        // A managed agent's handle is the one it was registered under: the session that brought it in finds it by that.
+        if (this.only)
+            throw new RuntimeError("MANAGED_AGENT", "A brought agent keeps the handle it was given");
         const name = sessionNameOf(raw);
         if (!name || redact(name) !== name)
             throw new RuntimeError("BAD_NAME", `a session name is one or two words (letters, digits, '-', '_' or '.'; at most ${SESSION_NAME_MAX} characters; not only digits)`);
@@ -540,6 +562,8 @@ export class Runtime extends EventEmitter {
         const agent = (agentName || this.defaultAgentName()).toLowerCase();
         if (!NAME.test(agent))
             throw new RuntimeError("BAD_NAME", "agent name must be lowercase letters, digits, '-', '_' or '.', starting with a letter or digit");
+        if (this.only && cluster !== this.only)
+            throw new RuntimeError("OTHER_TEAM", "a managed agent stays in the one team it was brought into");
         if (this.members.has(cluster))
             throw new RuntimeError("ALREADY_JOINED", `this session is already in cluster ${cluster} as ${this.members.get(cluster)?.agent}`);
         const taken = this.store.membership(cluster, agent);
@@ -673,6 +697,29 @@ export class Runtime extends EventEmitter {
             relay = DAEMON;
         const m = this.admit(i.cluster, i.token, i.secret, agentName, o.name ?? null, undefined, relay);
         return { cluster: m.cluster, agent: m.agent, transport: i.transport };
+    }
+    /**
+     * How a process this session starts enters the same team: by the open team's name when this
+     * computer's user has it by name, else with the invite, rebuilt from this membership's stored
+     * parts. For the child's standard input only: never a tool result, a log line or an argument.
+     */
+    admission(cluster) {
+        const m = this.member(cluster);
+        const transport = transportOf(m.row.relay);
+        const head = { cluster: m.cluster, name: m.row.name, transport };
+        if (transport !== "relay" && m.row.name) {
+            try {
+                const team = teamKey(m.row.name);
+                const open = findOpenTeam(transport, team);
+                if (open && parseInvite(open).cluster === m.cluster)
+                    return { ...head, team };
+            }
+            catch {
+                /* not an open team's name */
+            }
+        }
+        const invite = formatInvite({ cluster: m.cluster, token: m.secret.token, secret: m.secret.secret, transport });
+        return { ...head, invite, ...(transport === "relay" ? { relay: m.row.relay } : {}) };
     }
     async connectionState(cluster) {
         await this.settle(5000);
@@ -833,10 +880,10 @@ export class Runtime extends EventEmitter {
         if (hits.length > 1)
             throw new RuntimeError("AMBIGUOUS_TARGET", `"${clean(to, 63)}" matches ${hits.length} peers and nothing was sent. Pass the full handle of one: ${hits.map((p) => p.agent + (clean(p.state?.role, 32) && this.trust(m, p.agent) !== "observe" ? ` (role ${clean(p.state?.role, 32)})` : "")).sort().join(", ")}`);
         if (!NAME.test(t))
-            throw new RuntimeError("NO_RECIPIENT", `no online peer is called "${clean(to, 63)}"; see cluster members`);
+            throw new RuntimeError("NO_RECIPIENT", `no online peer is called "${clean(to, 63)}"; see cluster members.${MISSING_PEER}`);
         // A handle this session has never seen is a mistake, not a peer to wait for.
         if (!this.store.get("SELECT 1 FROM peers WHERE cluster=? AND agent=? AND peer=?", m.cluster, m.agent, t))
-            throw new RuntimeError("UNKNOWN_PEER", `no peer called "${t}" is online or was seen in this team${online.length ? `; online: ${online.map((p) => p.agent).sort().slice(0, 20).join(", ")}` : ""}`);
+            throw new RuntimeError("UNKNOWN_PEER", `no peer called "${t}" is online or was seen in this team${online.length ? `; online: ${online.map((p) => p.agent).sort().slice(0, 20).join(", ")}` : ""}.${MISSING_PEER}`);
         return { to: t };
     }
     clusters() {

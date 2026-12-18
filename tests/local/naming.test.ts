@@ -71,6 +71,8 @@ test("named through the tool: the handle becomes <client>-<project>-<name>, and 
   const before = did(a);
   // Until it has a name, the session is told to take one by itself.
   assert.match(instructions(a), /no name yet.*name it yourself, without asking the person/s);
+  // A peer that is not in the team: Codex on this computer the session brings in itself, anything else the person does; never by driving another application.
+  assert.match(instructions(a), /Codex on this computer: bring it in yourself with the cluster tool \(action bring, client codex\).*do not open or drive other applications.*only the person can bring it in.*join the MeshKore team <team name>.*never through chat/s);
   const first = await tool(a, "cluster", { action: "status" });
   assert.match(first.rest, /this session has no name yet/);
   // A message the peer could not send yet, addressed to the handle about to change.
@@ -264,7 +266,7 @@ test("send: a short name or a role that matches one peer is delivered; an ambigu
   );
   // The bare client-project names three sessions and none of them is the bare handle: ambiguous.
   assert.throws(() => x.send({ to: "claude-my-project", text: "which one?" }), (e: Error & { code?: string }) => e.code === "AMBIGUOUS_TARGET" && e.message.includes(me(s3)));
-  assert.throws(() => x.send({ to: "nobody", text: "typo" }), (e: Error & { code?: string }) => e.code === "UNKNOWN_PEER");
+  assert.throws(() => x.send({ to: "nobody", text: "typo" }), (e: Error & { code?: string }) => e.code === "UNKNOWN_PEER" && /Codex on this computer, bring it in with the cluster tool \(action bring, client codex\).*only the person can bring in\. Do not open or drive other applications/.test(e.message));
   assert.equal(x.delivery({ limit: 50 }).length, sentBefore, "nothing was queued for an ambiguous or unknown target");
   // The tool says the same, with the list.
   const r = await tool(x, "send", { action: "direct", to: "relay", text: "which one?" });

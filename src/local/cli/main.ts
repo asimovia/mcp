@@ -7,8 +7,9 @@ import { log, redact } from "../log.js";
 import { serveStdio } from "../mcp/server.js";
 import { hookMain } from "../adapters/hook-cli.js";
 import { launchCodex } from "./launch-codex.js";
-import { configCmd, connect, disconnect, doctor, status, trust } from "./onboarding.js";
-import { parseArgs } from "./args.js";
+import { managedCodex } from "./managed-codex.js";
+import { configCmd, connect, disconnect, doctor, link, status, trust, unlink } from "./onboarding.js";
+import { parseArgs, type Args } from "./args.js";
 import { SERVER_VERSION } from "../../config.js";
 import { instructions } from "../mcp/awareness.js";
 import { Runtime } from "../runtime/runtime.js";
@@ -22,6 +23,10 @@ const HELP = `meshkore ${SERVER_VERSION} — MeshKore collaboration for coding a
                                     Codex on an app-server of ours (an alternative: a normal Codex session is woken through codex queue)
   meshkore connect <claude|codex> (--invite-stdin | --create N) [--name H] [--project D] [--global-mcp]
   meshkore disconnect <claude|codex> [--project D] [--leave]
+  meshkore link [<folder>] [--codex ask|advise|edit|no] [--no-auto-join] [--max-agents N]
+                                    once per computer: sessions under <folder> (default: this project) work together with
+                                    no join step; --codex: whether agents there may bring Codex in (default: ask each time)
+  meshkore unlink [<folder>]
   meshkore status | doctor
   meshkore context [--project D] [--kind K]
   meshkore trust [<cluster> <peer|*> <observe|receive|communicate|collaborate|delegate|default>] [--project D]
@@ -42,7 +47,14 @@ async function main(argv: string[]): Promise<number> {
     process.stderr.write(`meshkore needs Node 22.13 or newer (found ${process.versions.node})\n`);
     return 1;
   }
-  const a = parseArgs(argv);
+  let a: Args;
+  try {
+    a = parseArgs(argv);
+  } catch (e) {
+    // Nothing has run yet: a line that is not understood changes nothing.
+    process.stderr.write(`meshkore: ${(e as Error).message}. Nothing was changed. See: meshkore help\n`);
+    return 2;
+  }
   if (a.flags.invite) throw new Error("Unsupported option. Use --invite-stdin or the native setup dialog: an invite never goes in a command line.");
   if (a.flags.direct === true && a.flags.local === true) throw new Error("--direct and --local are two different modes: pick one");
   // Mode 3 (--direct) or mode 2 (--local) for clusters made from here; inherited by the processes this one starts.
@@ -62,10 +74,17 @@ async function main(argv: string[]): Promise<number> {
       });
     case "codex":
       return launchCodex(a);
+    case "managed-codex":
+      // Started by a session (cluster action bring), never by hand.
+      return managedCodex(a);
     case "connect":
       return connect(a);
     case "disconnect":
       return disconnect(a);
+    case "link":
+      return link(a);
+    case "unlink":
+      return unlink(a);
     case "status":
       return status();
     case "doctor":

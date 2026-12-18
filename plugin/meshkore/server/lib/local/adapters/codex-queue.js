@@ -16,8 +16,9 @@
  * set), else from what an earlier process of this membership stored.
  */
 import { spawn, spawnSync } from "node:child_process";
-import { accessSync, constants, readlinkSync, statSync } from "node:fs";
+import { accessSync, constants, readlinkSync, realpathSync, statSync } from "node:fs";
 import { basename, delimiter, isAbsolute, join, sep } from "node:path";
+import { under } from "../runtime/links.js";
 import { log } from "../log.js";
 import { NAME, ancestors } from "../runtime/runtime.js";
 /** A Codex thread id is a UUID. Nothing else is ever passed to the binary as one. */
@@ -62,10 +63,10 @@ const runnable = (p) => {
         return false;
     }
 };
-function onPath(name, env) {
+function onPath(name, env, skip) {
     const names = process.platform === "win32" && !/\.exe$/i.test(name) ? [`${name}.exe`] : [name];
     for (const dir of (env.PATH ?? env.Path ?? "").split(delimiter)) {
-        if (!dir)
+        if (!dir || skip?.(dir))
             continue;
         for (const n of names)
             if (runnable(join(dir, n)))
@@ -94,20 +95,36 @@ function ancestorCodex() {
  * In order: `MESHKORE_CODEX_BIN` (it decides alone when set), the Codex binary
  * among this process's ancestors, `codex` on PATH, the desktop app's own copy.
  */
-export function resolveCodexBin(env = process.env) {
+export function resolveCodexBin(env = process.env, o = {}) {
+    // `notUnder` (a process started with nobody watching): the binary is an absolute path that is not
+    // inside that folder, and PATH entries that are relative or inside it are not searched. A project
+    // cannot put its own `codex` in front.
+    const real = (p) => {
+        try {
+            return realpathSync(p);
+        }
+        catch {
+            return p;
+        }
+    };
+    // Neither the path as written nor what it resolves to, and by what the folders are on disk: another
+    // spelling of the project's path (letter case, a link) is still the project.
+    const inside = (p) => !!o.notUnder && (under(o.notUnder, p) || under(o.notUnder, real(p)));
+    const skip = o.notUnder ? (dir) => !isAbsolute(dir) || inside(dir) : undefined;
+    const ok = (p) => (p && (!o.notUnder || (isAbsolute(p) && !inside(p))) ? p : null);
     const forced = env.MESHKORE_CODEX_BIN;
     if (forced) {
-        const found = forced.includes("/") || forced.includes(sep) ? (runnable(forced) ? forced : null) : onPath(forced, env);
+        const found = ok(forced.includes("/") || forced.includes(sep) ? (runnable(forced) ? forced : null) : onPath(forced, env, skip));
         return found ? { path: found, via: "MESHKORE_CODEX_BIN" } : { path: null, via: "MESHKORE_CODEX_BIN does not name an executable file" };
     }
-    const parent = ancestorCodex();
+    const parent = ok(ancestorCodex());
     if (parent)
         return { path: parent, via: "the Codex process that started this server" };
-    const path = onPath("codex", env);
+    const path = ok(onPath("codex", env, skip));
     if (path)
         return { path, via: "PATH" };
     for (const app of CODEX_APP_BINARIES[process.platform] ?? [])
-        if (runnable(app))
+        if (runnable(app) && ok(app))
             return { path: app, via: "the Codex app" };
     return { path: null, via: "no codex binary found (looked at the process that started this server, PATH and the Codex app)" };
 }

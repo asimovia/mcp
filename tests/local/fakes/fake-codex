@@ -1,3 +1,34 @@
 #!/bin/sh
-# Stands in for the codex binary in tests: only `app-server --listen unix://…`.
-exec node --import tsx "$(dirname "$0")/app-server.ts" "$@"
+# Stands in for the codex binary in tests: `app-server --listen unix://…|stdio://`, and `mcp list --json`
+# (the MCP servers of the person's configuration: MeshKore and one other) and `features list`.
+# Started from any directory (a managed agent runs in its project): tsx is resolved from this repository.
+if [ "$1" = "mcp" ]; then
+  if [ -f "$MESHKORE_HOME/fake-codex-mcp-fails" ]; then exit 1; fi
+  echo '[{"name":"meshkore","enabled":true},{"name":"other_tools","enabled":true}]'
+  exit 0
+fi
+if [ "$1" = "features" ]; then
+  # A marker file in the state directory makes it fail, print something else, or ignore `--disable`.
+  if [ -f "$MESHKORE_HOME/fake-codex-features-fail" ]; then exit 1; fi
+  if [ -f "$MESHKORE_HOME/fake-codex-features-odd" ]; then echo 'Features are described in the manual.'; exit 0; fi
+  apps=true; plugins=true
+  if [ ! -f "$MESHKORE_HOME/fake-codex-features-stuck" ]; then
+    prev=""
+    for a in "$@"; do
+      if [ "$prev" = "--disable" ]; then
+        if [ "$a" = "apps" ]; then apps=false; fi
+        if [ "$a" = "plugins" ]; then plugins=false; fi
+      fi
+      prev="$a"
+    done
+  fi
+  # The second list (the one read with --disable) leaves a feature out: it is then not confirmed off.
+  if [ -f "$MESHKORE_HOME/fake-codex-features-vanish" ] && [ "$apps" = "false" ]; then
+    printf 'plugins              under development  %s\nshell_tool           stable             true\n' "$plugins"; exit 0
+  fi
+  printf 'apps                 stable             %s\nplugins              under development  %s\nshell_tool           stable             true\nguard.thread_ctx     removed            false\n' "$apps" "$plugins"
+  exit 0
+fi
+FAKE_CODEX_CWD="$(pwd)"; export FAKE_CODEX_CWD
+cd "$(dirname "$0")/../../.." || exit 1
+exec node --import tsx "tests/local/fakes/app-server.ts" "$@"

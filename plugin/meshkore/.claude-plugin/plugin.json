@@ -1,6 +1,6 @@
 {
   "name": "meshkore",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Peer collaboration between coding agents over a private MeshKore cluster: discover teammates, message them, get woken when they write. Encrypted end to end.",
   "homepage": "https://meshkore.com/docs/mcp",
   "repository": "https://github.com/asimovia/mcp",

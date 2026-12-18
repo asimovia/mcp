@@ -22,6 +22,8 @@ import { readPeersRow, type PolicySource } from "../runtime/project-policy.js";
 import { USER_AGENT, relayBase, stateConfig } from "../net/relay-api.js";
 import { flag, type Args } from "./args.js";
 import { resolveCodexBin } from "../adapters/codex-queue.js";
+import { BRING_MODES, linkFolder, readLinks, setMaxAgents, unlinkFolder, type BringMode } from "../runtime/links.js";
+import { managedList, stopManagedUnder } from "../adapters/codex-bring.js";
 
 const out = (s: string): void => void process.stdout.write(s + "\n");
 
@@ -244,6 +246,12 @@ export function status(): number {
     const unread = s.get<{ n: number }>("SELECT COUNT(*) n FROM inbox WHERE cluster=? AND agent=? AND surfaced_at IS NULL", m.cluster, m.agent)?.n ?? 0;
     out(`${m.kind.padEnd(12)} ${m.agent.padEnd(24)} cluster ${m.name ?? m.cluster} · project ${m.project} · waiting to send ${open} · unread ${unread}`);
   }
+  try {
+    for (const f of readLinks().folders) out(`linked folder: ${f.path} · ${f.autoJoin ? "no join step" : "join by hand"} · Codex: ${CODEX_WORDS[f.bring]}`);
+  } catch (e) {
+    out(`linked folders: unknown. ${(e as Error).message}`);
+  }
+  for (const m of managedList(s)) out(`brought agent: ${String(m.client)} ${String(m.peer ?? "(starting)")} · ${String(m.project)} · ${String(m.may)}`);
   for (const r of s.liveRuntimes()) out(`running: pid ${r.pid} ${r.kind} ${r.role} · ${r.project}${r.session_id ? ` · session ${r.session_id.slice(0, 8)}` : ""}${r.kind === "codex" ? ` · wake: ${codexWake(r)}` : ""}`);
   s.close();
   return 0;
@@ -259,6 +267,56 @@ function codexWake(r: { role: string; session_id: string | null }): string {
   if (!r.session_id) return "next turn (no Codex thread id yet)";
   const bin = resolveCodexBin();
   return bin.path ? "queue" : `next turn (${bin.via})`;
+}
+
+/**
+ * `meshkore link [<folder>] [--codex ask|advise|edit|no] [--no-auto-join]`, `meshkore link --max-agents <n>`:
+ * the person grants a link from their own terminal. Without `--codex`, the person is asked each time.
+ */
+export function link(a: Args): number {
+  try {
+    const max = flag(a, "max-agents");
+    if (max !== undefined) {
+      setMaxAgents(Number(max));
+      out(`at most ${Number(max)} brought agents run at once on this computer`);
+      if (!a._[1]) return 0;
+    }
+    const codex = flag(a, "codex") ?? "ask";
+    if (!(BRING_MODES as readonly string[]).includes(codex)) throw new Error("--codex is ask, advise, edit or no");
+    const l = linkFolder(a._[1] ?? projectDir(flag(a, "project")), codex as BringMode, a.flags["no-auto-join"] !== true);
+    out(`linked: ${l.path} (and every folder under it, including ones added later). ${l.autoJoin ? "Sessions there work together with no join step. " : ""}Codex: ${CODEX_WORDS[l.bring]}.`);
+    return 0;
+  } catch (e) {
+    out((e as Error).message);
+    return 1;
+  }
+}
+
+const CODEX_WORDS: Record<BringMode, string> = {
+  no: "agents may not bring it in",
+  ask: "a dialog asks each time",
+  advise: "agents may bring it in to advise, with no file changes",
+  edit: "agents may bring it in to advise and edit files in the project",
+};
+
+/** `meshkore unlink [<folder>]`: the grant is removed and the agents brought in under it are stopped. */
+export async function unlink(a: Args): Promise<number> {
+  const folder = a._[1] ?? projectDir(flag(a, "project"));
+  let gone: Awaited<ReturnType<typeof unlinkFolder>>;
+  try {
+    gone = unlinkFolder(folder);
+    if (!gone) out(`no link on ${folder}; linked folders: ${readLinks().folders.map((f) => f.path).join(", ") || "none"}`);
+  } catch (e) {
+    out((e as Error).message);
+    return 1;
+  }
+  if (!gone || gone === "changed") return 1;
+  const s = new Store();
+  const stop = await stopManagedUnder(s, gone);
+  s.close();
+  out(`unlinked: ${gone.path}${stop.stopped.length ? ` · stopped the agents brought in for: ${stop.stopped.join(", ")}` : ""}`);
+  if (stop.failed.length) out(`not confirmed stopped (each stops by itself at its next check; see meshkore status): ${stop.failed.join(", ")}`);
+  return stop.failed.length ? 1 : 0;
 }
 
 export async function doctor(): Promise<number> {

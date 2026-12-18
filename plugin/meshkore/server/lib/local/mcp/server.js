@@ -25,6 +25,21 @@ export const LOCAL_SERVER_NAME = "meshkore";
 function textOf(v) {
     return typeof v === "string" ? v : JSON.stringify(v, null, 1);
 }
+/**
+ * What a managed agent (brought in by a session) may do with these tools, whatever its client's own
+ * configuration offers: direct messages and replies in its one team, its inbox, and reading its
+ * state and the team. No broadcast, no membership change, no public network, nothing that starts a
+ * process. Its state as peers see it (name, role, status, task) is set by its runtime only: a
+ * status text reaches every peer, so setting one would be a broadcast.
+ */
+function managedGuard(name, args) {
+    const ok = (name === "send" && (args.action === "direct" || args.action === "reply")) ||
+        name === "inbox" ||
+        (name === "status" && args.action === "get") ||
+        (name === "cluster" && (args.action === "list" || args.action === "status" || args.action === "members"));
+    if (!ok)
+        throw new RuntimeError("MANAGED_AGENT", "This agent was brought into one team to answer its teammates: it can send a direct message or a reply there, and read its inbox, its status and the roster. Nothing else is available to it: its name, role and status are fixed.");
+}
 /** Every tool result carries what arrived since the last interaction. */
 export async function runLocalTool(rt, name, args) {
     let content;
@@ -34,6 +49,8 @@ export async function runLocalTool(rt, name, args) {
         const input = JSON.stringify(args);
         if (redact(input) !== input)
             throw new RuntimeError("SECRET", "Do not pass credentials to tools");
+        if (rt.only)
+            managedGuard(name, args);
         if (tool)
             content = [{ type: "text", text: textOf(await tool.run(rt, args)) }];
         else if (HOSTED_NAMES.has(name)) {

@@ -23,6 +23,124 @@ Then ask Codex: "join the MeshKore team my-team" (a team on this computer: by na
 Once it has joined, a Codex session wakes by itself when a teammate writes: no launcher is
 needed. See "Wake in Codex" below for how, and for what was and was not measured.
 
+## Ask Codex from Claude Code
+
+Just ask — the agent brings Codex in:
+
+    Get advice from Codex on this plan.
+
+The session calls `cluster` with action `bring` (or run `/meshkore:bring`). A Codex for this project
+joins this session's team and the tool returns its handle once it can really answer (signed in,
+model accepted, conversation open); the session asks it with `send` and stops it with action
+`dismiss`. Codex must be installed and signed in (`codex login`): if it is not, the agent tells you
+and does not open or drive the Codex application.
+
+The Codex brought in is a managed one, apart from your own Codex sessions:
+
+- **Its own identity and conversation.** Handle `codex-managed-<project>`, a new conversation at each
+  start. It never resumes a conversation and never touches yours.
+- **One team.** Only the team it was brought into, whatever else your Codex is a member of.
+- **A restricted profile, set and checked at each start**, not taken from your Codex configuration:
+  a sandbox that cannot write anywhere and has no network (or, only where your link says so, one
+  that may write inside the project and nowhere else), no approvals (a request for one is declined
+  at once, never granted), the project as working directory, and no MCP server other than MeshKore.
+  If Codex does not confirm all of it in full (working directory, sandbox, every writable folder,
+  approval policy, and a complete list of MCP servers in which only MeshKore is on, running, with
+  exactly its three message tools), it is not started.
+- **It can read more than the project.** Codex offers no sandbox that confines reading to one
+  folder and reports it, so none is promised: the brought Codex can read any file this computer
+  user can read, and can tell its teammates in that team what it reads. The dialog says so where
+  you consent. Bring it only into a team whose members may see what your user can read.
+- **Codex features switched off, each one confirmed.** Connectors (`apps`), plugins
+  (`plugins`, `remote_plugin`), browser and computer control (`browser_use`, `browser_use_external`,
+  `computer_use`, `in_app_browser`, `in_app_local_automation`), sub-agents (`multi_agent`), hooks
+  (`hooks`) and image generation (`image_generation`): Codex is asked for its feature list, and
+  again with those switched off, and each one it has must then be reported off. If the list cannot
+  be read or understood, or one stays on, Codex is not started. What is confirmed is Codex's own
+  report of these named features; a feature under another name is not covered, and web search is
+  set off in the configuration without a report to confirm it.
+- **Only under your current grant.** A start carries the revision of what you allowed; the new
+  process checks it again by itself at the start, every few seconds and before each turn, and stops
+  when you change or remove the link. It never falls back to a default permission.
+- **Messages only.** It can send a direct message or a reply in that team and read its inbox, its
+  status and the roster: no broadcast, no joining or leaving, no public network. Its name, role and
+  status are fixed by its runtime.
+- **One per project and team**, shared by every session that asks; at most 4 at once on the computer
+  (`meshkore link --max-agents <n>`); it stops after 30 minutes without a message. `dismiss` stops it
+  and keeps its membership; its place is held until its processes are confirmed gone, and a stop
+  that could not be confirmed is said in the result.
+- **Nothing secret in arguments or logs.** A team of this computer is joined by its name; a cloud
+  team's invite goes to the new process on its standard input. That process gets a short list of
+  environment variables (no provider keys, nothing of the session's host). Its log is in `logs/` of
+  the MeshKore state directory, never in the chat: fixed codes and whole, redacted, length-bounded
+  lines only.
+
+Any other client, or another computer, is yours to bring in: open it and join the team there.
+
+### Link a folder once
+
+    /meshkore:link ~/projects        (or in a terminal: meshkore link ~/projects --codex advise)
+
+You grant a link yourself, in a local dialog (the agent cannot answer it; with no dialog nothing is
+linked). The dialog is shown by the system's own program from its fixed system location, never one
+found on `PATH`; where there is none that qualifies, there is no dialog and nothing is granted. The
+folder is shown as its real path, and the grant is stored only if that path still names the same
+directory when you answer. Then one choice about Codex:
+
+| Answer | Agents in that folder… |
+|---|---|
+| Ask me each time (the default) | bring Codex in only after you confirm each start; it cannot change any file |
+| Advise, no file changes | bring Codex in by themselves; it cannot change any file |
+| Advise and edit files | bring Codex in by themselves; it may change files inside the project, and nowhere else |
+
+In every case Codex has no network access, and in every case it can read any file this computer
+user can read, not only the folder, and can tell its teammates in that team what it reads.
+
+A link covers the folder and every folder under it, including ones added later: link the folder
+that holds your projects only if every project you put there may work this way. After that, every
+session whose project is in the folder needs no create or join step: at its first `send`, `bring` or
+status it is placed in its project's own team on this computer (mode 3; two projects with the same
+folder name get different teams). Without a link, and for a cloud team, a dialog asks you before each
+start of Codex. The first time a session makes or joins a team on a computer with no link, the dialog
+offers one; "not now" is remembered.
+
+For more restriction, do not link, link a single project, or choose "ask me each time".
+`/meshkore:link --remove <folder>` asks you in the same kind of dialog, which says what will apply
+to the folder afterwards (a wider link may then be the one in force); `meshkore unlink <folder>` in
+your terminal removes it directly. Either way the agents brought in under it stop, and one that
+does not confirm it is named. From a session, every change of a link goes through your dialog.
+`/meshkore:status` lists links and brought agents.
+
+A link is this user's own setting: a file only this user can read, in the MeshKore state directory
+(it holds no secret). A change replaces it whole. It is used only if all of it is well formed: a
+file that cannot be read, or with one entry that is not what this version writes, is never treated
+as empty or repaired; nothing is changed on it and nothing is allowed until you correct or remove
+it (the refusal names the file). A project is matched to its link by what the folders are on disk,
+not by how the path is spelled (letter case, links). That keeps other users of the computer out. It
+is not a barrier against a program already running unrestricted as you. A link changes no trust
+level and no tool approval and exposes no secret, and nothing is ever linked automatically.
+
+In the terminal a line is taken whole or not at all: an unknown option, an option without its value
+or a word too many is an error, and nothing is changed.
+
+### Limits
+
+- **Reading is not confined** to the project (see above).
+- **A linked folder that is replaced.** A link is stored with the identity of its folder. If the
+  path later names another directory, that link allows nothing until you link it again or remove
+  it. An agent that is already running checks that its project is still the same directory when it
+  starts and when it opens its conversation, not continuously afterwards.
+- **Revocation is not instantaneous.** A brought agent checks its grant every few seconds and
+  before each turn, then stops by itself; a turn already running may go on until that check.
+- **The limit counts agents that are starting or ready.** One that is still stopping does not
+  count, so for a moment there can be one more process than the limit.
+- **A custom state directory** set only as a plugin option is not passed to a brought agent: set
+  `MESHKORE_HOME` in the environment instead.
+- **Same user only.** The setting, the executables and the local sockets are protected from other
+  users of the computer, not from a program already running unrestricted as you.
+- **Verified on macOS only.** Dialogs, stopping a process group, folder identity and the lock on
+  the setting have not been exercised on Linux or Windows.
+
 ## Use (Claude Code)
 
 - On this computer: `/meshkore:create <team> --direct` (or `--local`) in each client. The team is

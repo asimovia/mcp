@@ -76,3 +76,66 @@ export function log(level, msg, fields) {
         /* a log that cannot be written must not stop the runtime */
     }
 }
+/**
+ * Another program's diagnostics on their way to a log: whole lines only, each redacted as a whole
+ * and cut to a fixed length; a line that never ends is dropped, not written in parts; and a total
+ * size after which nothing more is written. A secret split across two reads is one line here, so
+ * it is seen whole by `redact` (or dropped whole), never written as two halves.
+ */
+export class LineLog {
+    write;
+    o;
+    buf = "";
+    dropping = false;
+    written = 0;
+    full = false;
+    constructor(write, o = {}) {
+        this.write = write;
+        this.o = o;
+    }
+    feed(chunk) {
+        if (this.full)
+            return;
+        const maxPending = this.o.maxPending ?? 16 * 1024;
+        this.buf += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+        for (let i = this.buf.indexOf("\n"); i >= 0; i = this.buf.indexOf("\n")) {
+            const line = this.buf.slice(0, i);
+            this.buf = this.buf.slice(i + 1);
+            if (this.dropping)
+                this.dropping = false; // the end of a record that was too long
+            else
+                this.emit(line);
+        }
+        if (this.buf.length > maxPending) {
+            // Too long to be a record: none of it is written.
+            this.buf = "";
+            if (!this.dropping)
+                this.emit("[a record longer than the limit was dropped]");
+            this.dropping = true;
+        }
+    }
+    /** The last line, when the program ended without a line break. */
+    end() {
+        const rest = this.buf;
+        this.buf = "";
+        if (rest && !this.dropping)
+            this.emit(rest);
+    }
+    emit(raw) {
+        if (this.full)
+            return;
+        const maxLine = this.o.maxLine ?? 2000;
+        // Redacted whole, then cut: a cut never leaves part of a value that would have been removed.
+        const clean = redact(raw.replace(/[\r\u0000-\u0008\u000b-\u001f]/g, " ")).trimEnd();
+        if (!clean)
+            return;
+        const line = (this.o.prefix ?? "") + (clean.length > maxLine ? clean.slice(0, maxLine) + " […]" : clean);
+        this.written += line.length + 1;
+        if (this.written > (this.o.maxTotal ?? 512 * 1024)) {
+            this.full = true;
+            this.write((this.o.prefix ?? "") + "[output limit reached: nothing more is recorded]");
+            return;
+        }
+        this.write(line);
+    }
+}

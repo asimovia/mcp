@@ -7,11 +7,12 @@
  */
 import { DatabaseSync } from "node:sqlite";
 import { chmodSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { log } from "../log.js";
 import { join } from "node:path";
 import { checkFile, stateDir } from "../paths.js";
 /** Bumped whenever SCHEMA changes: a store already at this version skips the migration. */
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 4;
 /** How long one statement waits for another process's lock before SQLITE_BUSY. */
 const BUSY_MS = 15_000;
 /** How long a session name, a named identity nobody takes and a released handle are remembered. */
@@ -82,6 +83,12 @@ CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS session_names(
   kind TEXT NOT NULL, project TEXT NOT NULL, session_id TEXT NOT NULL, name TEXT NOT NULL, updated_at INTEGER NOT NULL,
   PRIMARY KEY(kind, project, session_id));
+CREATE TABLE IF NOT EXISTS managed(
+  project TEXT NOT NULL, cluster TEXT NOT NULL, client TEXT NOT NULL, generation TEXT NOT NULL, state TEXT NOT NULL,
+  pid INTEGER NOT NULL DEFAULT 0, instance TEXT, agent TEXT, profile TEXT NOT NULL, error TEXT, failures INTEGER NOT NULL DEFAULT 0,
+  lease_until INTEGER NOT NULL, started_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, log TEXT,
+  grant_rev TEXT NOT NULL DEFAULT '', child_pid INTEGER NOT NULL DEFAULT 0, pid_start TEXT NOT NULL DEFAULT '', child_start TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY(project, cluster, client));
 CREATE TABLE IF NOT EXISTS handle_moves(
   cluster TEXT NOT NULL, handle TEXT NOT NULL, did TEXT NOT NULL, moved_to TEXT NOT NULL, at INTEGER NOT NULL,
   PRIMARY KEY(cluster, handle, did));
@@ -98,6 +105,37 @@ export const STATE_RANK = {
     failed: 9,
     expired: 9,
 };
+/** When a process started, as the system reports it (one fixed form, whatever the locale or time zone); empty when it cannot be told. */
+export function procStart(pid) {
+    if (!pid || process.platform === "win32")
+        return "";
+    for (const ps of ["/bin/ps", "/usr/bin/ps"]) {
+        try {
+            const r = spawnSync(ps, ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", timeout: 3000, env: { LC_ALL: "C", TZ: "UTC" }, stdio: ["ignore", "pipe", "ignore"] });
+            if (r.status === 0 && r.stdout.trim())
+                return r.stdout.trim();
+            if (r.error === undefined)
+                return "";
+        }
+        catch {
+            /* next */
+        }
+    }
+    return "";
+}
+/**
+ * Whether the process recorded as (`pid`, `start`) is still there. Dead is only said when it is
+ * proven: no process has that number, or the one that has it started at another time. Where the
+ * start time cannot be compared, a live process with that number counts as the recorded one.
+ */
+export function sameProc(pid, start) {
+    if (!pid || !pidAlive(pid))
+        return false;
+    if (!start)
+        return true;
+    const now = procStart(pid);
+    return !now || now === start;
+}
 export function pidAlive(pid) {
     if (pid === process.pid)
         return true;
@@ -157,6 +195,16 @@ export class Store {
                     this.db.exec("ALTER TABLE memberships ADD COLUMN label TEXT");
                 if (!cols.has("used_at"))
                     this.db.exec("ALTER TABLE memberships ADD COLUMN used_at INTEGER");
+                // Version 4: a managed agent carries the grant it was started under and the process it owns.
+                const managed = new Set(this.db.prepare("PRAGMA table_info(managed)").all().map((c) => c.name));
+                if (!managed.has("grant_rev"))
+                    this.db.exec("ALTER TABLE managed ADD COLUMN grant_rev TEXT NOT NULL DEFAULT ''");
+                if (!managed.has("child_pid"))
+                    this.db.exec("ALTER TABLE managed ADD COLUMN child_pid INTEGER NOT NULL DEFAULT 0");
+                if (!managed.has("pid_start"))
+                    this.db.exec("ALTER TABLE managed ADD COLUMN pid_start TEXT NOT NULL DEFAULT ''");
+                if (!managed.has("child_start"))
+                    this.db.exec("ALTER TABLE managed ADD COLUMN child_start TEXT NOT NULL DEFAULT ''");
                 this.db.exec(`PRAGMA user_version=${SCHEMA_VERSION}`);
             }
             this.db.exec("COMMIT");
@@ -336,6 +384,54 @@ export class Store {
     }
     liveRuntimes() {
         return this.all("SELECT * FROM runtimes ORDER BY started_at DESC").filter((r) => pidAlive(r.pid));
+    }
+    // ── managed agents (a client a session brought in) ──
+    /** Run `fn` under the database's write lock: what it reads cannot change before it writes. */
+    exclusive(fn) {
+        return withBusyRetry("exclusive", () => {
+            this.db.exec("BEGIN IMMEDIATE");
+            try {
+                const out = fn();
+                this.db.exec("COMMIT");
+                return out;
+            }
+            catch (e) {
+                try {
+                    this.db.exec("ROLLBACK");
+                }
+                catch {
+                    /* nothing open */
+                }
+                throw e;
+            }
+        });
+    }
+    managedRow(project, cluster, client) {
+        return this.get("SELECT * FROM managed WHERE project=? AND cluster=? AND client=?", project, cluster, client);
+    }
+    managedRows() {
+        return this.all("SELECT * FROM managed ORDER BY started_at");
+    }
+    putManaged(r) {
+        this.run("INSERT OR REPLACE INTO managed(project,cluster,client,generation,state,pid,instance,agent,profile,error,failures,lease_until,started_at,updated_at,log,grant_rev,child_pid,pid_start,child_start) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", r.project, r.cluster, r.client, r.generation, r.state, r.pid, r.instance, r.agent, r.profile, r.error, r.failures, r.lease_until, r.started_at, r.updated_at, r.log, r.grant_rev, r.child_pid, r.pid_start, r.child_start);
+    }
+    managedByGeneration(generation) {
+        return this.get("SELECT * FROM managed WHERE generation=?", generation);
+    }
+    /** `starting` → `ready`, and only that: a start that was asked to stop meanwhile never becomes ready. */
+    readyManaged(generation, agent) {
+        return this.run("UPDATE managed SET state='ready', agent=?, error=NULL, failures=0, updated_at=? WHERE generation=? AND state='starting'", agent, Date.now(), generation) > 0;
+    }
+    /** Change the row of one generation only: an older process never touches a newer one's registration. */
+    setManaged(generation, patch) {
+        const keys = Object.keys(patch);
+        if (!keys.length)
+            return false;
+        const sql = `UPDATE managed SET ${keys.map((k) => `${k}=?`).join(", ")}, updated_at=? WHERE generation=?`;
+        return this.run(sql, ...keys.map((k) => patch[k]), Date.now(), generation) > 0;
+    }
+    deleteManaged(generation) {
+        this.run("DELETE FROM managed WHERE generation=?", generation);
     }
     // ── mode 3 · clusters created on this machine ──
     putDirectCluster(cluster, tokenHash) {

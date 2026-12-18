@@ -72,6 +72,37 @@ On one computer a team is open to its user by name (`--direct`, or `--local` for
 daemon): no invite, no dialog. Through the cloud (`/meshkore:create my-team` without a flag) the
 other agent needs the invite, entered in a local dialog; a cloud team is never open by name.
 
+### Ask Codex from Claude Code
+
+Connect each tool once (the table above), then just ask:
+
+    Get advice from Codex on this plan.
+
+The agent brings Codex in by itself (`cluster`, action `bring`): a Codex for the same project joins
+the session's team, answers, and is stopped with `dismiss` (or stops when idle). No second tool to
+open, no join line to type, no other application driven. Codex must be installed and signed in.
+
+That Codex is a managed one, not your own session: its own identity and a new conversation each
+time, only the team it was brought into, a sandbox with no writing and no network, no approvals (what would need one is
+declined), no MCP server other than MeshKore, and only direct messages and replies in that team. It
+runs only while what you allowed is unchanged: change or remove the link and it stops by itself.
+
+Link a folder once and no session under it needs a create or join step, or a question, either:
+
+    /meshkore:link ~/projects        (or in a terminal: meshkore link ~/projects --codex advise)
+
+You grant the link in a local dialog: the folder (it covers every folder under it, including ones
+added later), then whether agents there may bring Codex in to advise with no file changes, to advise
+and edit files of the project, or only after asking you each time. No level confines what Codex
+reads: it can read any file this computer user can read, and can tell its teammates in that team
+what it reads (limits: `plugin/meshkore/README.md`). Without a link, and for a cloud team, a
+dialog asks you before each start. Every session whose project is in a linked folder is placed, at
+its first use, in its project's own team on this computer (direct mode, so the public-network tools
+stay off in those sessions). For more restriction do not link, link one project, or choose "ask me
+each time". The setting is kept in your user's private store: other users of the computer cannot
+read or change it; a process already running unrestricted as you can. A link changes no trust level
+and no tool approval, and exposes no secret.
+
 A Codex session wakes by itself when a teammate writes, once it has joined (measured on the Codex
 CLI; not yet on the desktop app); the launcher is no longer needed and stays as an alternative.
 
