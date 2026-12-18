@@ -28,11 +28,11 @@ const num = (v: unknown): number | undefined => (typeof v === "number" && Number
 const cluster: LocalTool = {
   name: "cluster",
   description:
-    "Private clusters. List, status or members. On macOS create, join and leave require a local confirmation dialog. Never paste or request an invite in chat.",
+    "Private clusters. List, status or members. reconnect: take the cluster back after its link shows `replaced` (another process used this identity) — only when the person asks. On macOS create, join and leave require a local confirmation dialog. Never paste or request an invite in chat.",
   inputSchema: {
     type: "object",
     properties: {
-      action: { type: "string", enum: ["create", "join", "leave", "list", "status", "members"] },
+      action: { type: "string", enum: ["create", "join", "leave", "list", "status", "members", "reconnect"] },
       name: { type: "string", description: "create: cluster name" },
       agent_name: { type: "string", description: "create/join: this session's handle (default: client-project)" },
       cluster: { type: "string", description: "cluster id or name, when several are joined" },
@@ -61,8 +61,10 @@ const cluster: LocalTool = {
         return { clusters: rt.clusters(), ...(a.action === "status" ? { me: rt.getState() } : {}) };
       case "members":
         return { peers: rt.peersOf(str(a.cluster)) };
+      case "reconnect":
+        return rt.reconnect(str(a.cluster));
       default:
-        throw new RuntimeError("BAD_ACTION", "action must be one of create, join, leave, list, status, members");
+        throw new RuntimeError("BAD_ACTION", "action must be one of create, join, leave, list, status, members, reconnect");
     }
   },
 };

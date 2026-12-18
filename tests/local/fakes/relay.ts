@@ -9,8 +9,11 @@ import { createServer, type Server } from "node:http";
 import { randomBytes } from "node:crypto";
 import type { AddressInfo } from "node:net";
 import { accept, refuse, type WS } from "../../../src/local/net/ws.js";
+import { verifyEd25519 } from "../../../src/local/crypto/keys.js";
+import { proofInput } from "../../../src/local/net/link.js";
 
 interface Sock {
+  replaced?: boolean;
   ws: WS;
   agent: string;
   did: string | null;
@@ -19,6 +22,12 @@ interface Sock {
 
 export interface FakeRelayOptions {
   meta?: boolean;
+  /** Require the join proof (collab.v1 AC-7) from members that present a DID. Default true. */
+  proof?: boolean;
+  /** Accepted clock skew of a proof, seconds. */
+  proofWindowSecs?: number;
+  /** The relay's clock (tests move it to put a client out of the window). */
+  now?: () => number;
 }
 
 export class FakeRelay {
@@ -27,10 +36,21 @@ export class FakeRelay {
   /** Every frame a member wrote, with its sender. */
   log: { from: string; frame: unknown }[] = [];
   created = 0;
+  /** Join attempts and their outcome, for assertions. */
+  joins: { agent: string; result: string }[] = [];
+  /** Every proof query value seen (to replay one in a test). */
+  proofs: string[] = [];
   private meta: boolean;
+  private proof: boolean;
+  private window: number;
+  now: () => number;
+  private nonces = new Map<string, number>();
 
   constructor(o: FakeRelayOptions = {}) {
     this.meta = o.meta !== false;
+    this.proof = o.proof !== false;
+    this.window = o.proofWindowSecs ?? 120;
+    this.now = o.now ?? (() => Math.floor(Date.now() / 1000));
     this.server = createServer((req, res) => {
       if (req.method === "POST" && req.url === "/v1/clusters") {
         let body = "";
@@ -66,11 +86,33 @@ export class FakeRelay {
           return refuse(socket, 400, { error: "invalid_meta" });
         }
       }
-      for (const s of c.socks) if (s.agent === agent && s.did !== did) return refuse(socket, 409, { error: "handle already connected under a different identity" });
+      const proofRaw = u.searchParams.get("proof");
+      if (proofRaw) this.proofs.push(proofRaw);
+      let proven = false;
+      if (this.proof && did) {
+        const bad = this.checkProof(m![1] as string, agent, did, proofRaw);
+        if (bad) {
+          this.joins.push({ agent, result: bad });
+          return refuse(socket, 401, { error: bad });
+        }
+        proven = true;
+      }
+      for (const s of c.socks) if (s.agent === agent && s.did !== did) {
+        this.joins.push({ agent, result: "409" });
+        return refuse(socket, 409, { error: "handle already connected under a different identity" });
+      }
+      // Same DID with a valid proof: the new connection takes over the name; the old socket is closed 4001.
+      const previous = proven ? [...c.socks].filter((s) => s.agent === agent) : [];
       const ws = accept(req, socket, head);
       if (!ws) return;
+      this.joins.push({ agent, result: previous.length ? "replaced" : "ok" });
+      for (const s of previous) {
+        c.socks.delete(s);
+        s.replaced = true;
+        s.ws.close(4001, "replaced");
+      }
       const me: Sock = { ws, agent, did, meta: metaRaw };
-      const wasOnline = [...c.socks].some((s) => s.agent === agent);
+      const wasOnline = previous.length > 0 || [...c.socks].some((s) => s.agent === agent);
       const others = new Map<string, Sock>();
       for (const s of c.socks) if (s.agent !== agent) others.set(s.agent, s);
       c.socks.add(me);
@@ -81,10 +123,31 @@ export class FakeRelay {
       if (!wasOnline) this.fanout(c.socks, me, { kind: "presence", agent, did, status: "online", ...(this.meta && metaRaw ? { meta: metaRaw } : {}) });
       ws.on("message", (text) => this.onMessage(c, me, text));
       ws.on("close", () => {
+        if (me.replaced) return;
         c.socks.delete(me);
         if (![...c.socks].some((s) => s.agent === agent)) this.fanout(c.socks, me, { kind: "presence", agent, did, status: "offline", ...(this.meta && metaRaw ? { meta: metaRaw } : {}) });
       });
     });
+  }
+
+  private checkProof(cluster: string, agent: string, did: string, raw: string | null): string | null {
+    if (!raw) return "proof_required";
+    let p: { ts?: unknown; n?: unknown; sig?: unknown };
+    try {
+      p = JSON.parse(Buffer.from(raw, "base64url").toString("utf8"));
+    } catch {
+      return "proof_invalid";
+    }
+    if (!Number.isInteger(p.ts) || typeof p.n !== "string" || typeof p.sig !== "string") return "proof_invalid";
+    if (Buffer.from(p.n, "base64url").length !== 16 || /[=+/]/.test(p.n)) return "proof_invalid";
+    if (!verifyEd25519(did, proofInput(cluster, agent, p.ts as number, p.n), p.sig)) return "proof_invalid";
+    const now = this.now();
+    if (Math.abs(now - (p.ts as number)) > this.window) return "proof_expired";
+    const key = `${cluster}|${did}|${p.n}`;
+    for (const [k, t] of this.nonces) if (t < now - 2 * this.window) this.nonces.delete(k);
+    if (this.nonces.has(key)) return "proof_replayed";
+    this.nonces.set(key, now);
+    return null;
   }
 
   private fanout(socks: Set<Sock>, except: Sock, obj: unknown): number {

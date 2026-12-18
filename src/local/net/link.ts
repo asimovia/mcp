@@ -8,7 +8,9 @@
  */
 
 import { EventEmitter } from "node:events";
+import { randomBytes } from "node:crypto";
 import { log } from "../log.js";
+import { b64u, utf8 } from "../util/enc.js";
 import { dial, UpgradeError, type WS } from "./ws.js";
 
 export interface LinkTiming {
@@ -35,10 +37,34 @@ export interface LinkOptions {
   agent: string;
   did: string;
   meta: string;
+  /** Ed25519 signature (base64url) over the given bytes with this identity's key: the proof of possession. */
+  sign?: (data: Uint8Array) => string;
   timing?: Partial<LinkTiming>;
 }
 
-export type LinkState = "idle" | "connecting" | "ready" | "offline" | "refused" | "closed";
+/**
+ * `offline` retries by itself; `refused` and `replaced` do not.
+ * `replaced`: another process connected with this same identity and the relay
+ * handed the name over to it (close 4001). Reconnecting would take it back and
+ * the two would push each other out forever, so this link stops until asked.
+ */
+export type LinkState = "idle" | "connecting" | "ready" | "offline" | "refused" | "replaced" | "closed";
+
+/** What the relay's 401 says about the proof of possession (collab.v1 join proof). */
+export type ProofError = "proof_required" | "proof_invalid" | "proof_expired" | "proof_replayed";
+const PROOF_ERRORS: ProofError[] = ["proof_required", "proof_invalid", "proof_expired", "proof_replayed"];
+
+/** The bytes a join proof signs. */
+export function proofInput(cluster: string, agent: string, ts: number, n: string): Uint8Array {
+  return utf8(`collab.v1 join|${cluster}|${agent}|${ts}|${n}`);
+}
+
+/** A fresh `proof` query value: new timestamp and nonce on every attempt. */
+export function makeProof(cluster: string, agent: string, sign: (d: Uint8Array) => string, now = Date.now()): string {
+  const ts = Math.floor(now / 1000);
+  const n = b64u(randomBytes(16));
+  return b64u(utf8(JSON.stringify({ ts, n, sig: sign(proofInput(cluster, agent, ts, n)) })));
+}
 
 export interface Frame {
   kind: string;
@@ -92,6 +118,13 @@ export class ClusterLink extends EventEmitter<LinkEvents> {
     this.set("closed", "");
   }
 
+  /** Dial again after `replaced` or `refused` — only when the person asks (or a new process starts). */
+  resume(): void {
+    if (this.stopped || (this.state !== "replaced" && this.state !== "refused")) return;
+    this.attempt = 0;
+    void this.connect();
+  }
+
   /** Test hook and stale handling: drop the socket as the network would. */
   drop(): void {
     this.ws?.terminate();
@@ -106,6 +139,7 @@ export class ClusterLink extends EventEmitter<LinkEvents> {
 
   private url(): { url: string; socketPath?: string } {
     const q = new URLSearchParams({ agent: this.o.agent, token: this.o.token, did: this.o.did, meta: this.o.meta, client: "meshkore-mcp" });
+    if (this.o.sign) q.set("proof", makeProof(this.o.cluster, this.o.agent, this.o.sign));
     const path = `/v1/clusters/${encodeURIComponent(this.o.cluster)}/ws?${q.toString()}`;
     if (this.o.base.startsWith("unix:")) return { url: "ws://localhost" + path, socketPath: this.o.base.slice(5) };
     return { url: this.o.base.replace(/^http/, "ws").replace(/\/+$/, "") + path };
@@ -120,14 +154,27 @@ export class ClusterLink extends EventEmitter<LinkEvents> {
       ws = await dial(url, { socketPath, timeoutMs: this.timing.connectTimeoutMs });
     } catch (e) {
       if (this.stopped) return;
+      const proof = e instanceof UpgradeError && e.status === 401 ? PROOF_ERRORS.find((p) => e.body.includes(p)) : undefined;
+      if (proof === "proof_expired") {
+        // Almost always this machine's clock: not definitive. Tell the person, retry slowly.
+        log("warn", "the relay rejected the join proof as out of its time window; check this computer's clock", { cluster: this.o.cluster });
+        this.set("offline", "proof_expired: check this computer's date and time");
+        return this.schedule(true);
+      }
+      if (e instanceof UpgradeError && e.status === 409) {
+        // Another identity (DID) holds this name in the cluster.
+        log("warn", "another identity holds this name in the cluster", { cluster: this.o.cluster, agent: this.o.agent });
+        this.set("offline", `name_taken: another identity is connected as "${this.o.agent}"`);
+        return this.schedule(true);
+      }
       if (e instanceof UpgradeError && [400, 401, 403, 404].includes(e.status)) {
         // Wrong token, unknown cluster, bad handle: retrying cannot fix it.
         log("warn", "cluster refused the connection", { cluster: this.o.cluster, status: e.status });
-        return this.set("refused", `HTTP ${e.status} ${e.body.slice(0, 160)}`);
+        return this.set("refused", proof ?? `HTTP ${e.status} ${e.body.slice(0, 160)}`);
       }
       const why = e instanceof UpgradeError ? `HTTP ${e.status} ${e.body.slice(0, 160)}` : (e as Error).message;
       this.set("offline", why);
-      return this.schedule(e instanceof UpgradeError && e.status === 409);
+      return this.schedule(false);
     }
     if (this.stopped) return ws.close();
     this.ws = ws;
@@ -139,6 +186,12 @@ export class ClusterLink extends EventEmitter<LinkEvents> {
       this.ws = null;
       this.clearTimers();
       if (this.stopped) return;
+      if (code === 4001) {
+        // The relay gave this name to a newer connection with the same identity (a
+        // valid proof): another process of ours. Do not take it back on our own.
+        log("warn", "another process connected with this identity; this link stops", { cluster: this.o.cluster, agent: this.o.agent });
+        return this.set("replaced", "another process connected with this identity");
+      }
       this.set("offline", `closed ${code} ${reason}`.trim());
       this.schedule(false);
     });

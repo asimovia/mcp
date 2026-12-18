@@ -15,7 +15,7 @@ import { randomBytes } from "node:crypto";
 import { basename } from "node:path";
 import { log, registerSecret, redact } from "../log.js";
 import { projectDir, socketPath } from "../paths.js";
-import { generateIdentity, identityFromSecret, type Identity } from "../crypto/keys.js";
+import { generateIdentity, identityFromSecret, signEd25519, type Identity } from "../crypto/keys.js";
 import { dmKey, encodeMeta, grpKey, isSealed, open, seal, signEnvelope, verifyEnvelopeSig, verifyMeta } from "../crypto/seal.js";
 import {
   newEnvelope,
@@ -259,6 +259,7 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
       agent: row.agent,
       did: id.did,
       meta: encodeMeta(secretBytes, row.cluster, row.agent, id.did, id.pk, row.kind, secret.ed),
+      sign: (data) => signEd25519(secret.ed, data),
       timing: this.linkTiming,
     });
     const m = new Member(row, secret, id, link);
@@ -274,15 +275,38 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
     });
     link.on("state", (state, detail) => {
       if (this.stopped || this.members.get(m.cluster) !== m) return;
+      if (state === "ready") for (const k of [...this.noticed]) if (k.startsWith(`${m.cluster}|${m.agent}|`)) this.noticed.delete(k);
       if (state !== "ready") {
         m.acks = [];
         for (const p of m.peers.values()) p.online = false;
       }
       if (state === "refused") this.store.notice(m.cluster, m.agent, `Cluster ${row.name || m.cluster} refused the connection (${detail}). Join again with a valid invite.`);
+      if (state === "replaced")
+        this.store.notice(m.cluster, m.agent, `Another process connected to cluster ${row.name || m.cluster} as "${m.agent}" with this same identity, so this session stopped using it (it will not reconnect on its own, to avoid the two taking turns). Close the other one, or restart this session to take it back.`);
+      if (state === "offline" && detail.startsWith("proof_expired"))
+        this.noticeOnce(m, "clock", `The relay rejected this computer's time while connecting to cluster ${row.name || m.cluster}: check the date and time settings. Retrying slowly.`);
+      if (state === "offline" && detail.startsWith("name_taken"))
+        this.noticeOnce(m, "name", `Another agent identity is connected to cluster ${row.name || m.cluster} as "${m.agent}". Retrying slowly; if it persists, leave and join with another name.`);
       this.emit("link", m.cluster, state);
     });
     link.start();
     return m;
+  }
+
+  private noticed = new Set<string>();
+  /** One notice per member and topic until the link is ready again. */
+  private noticeOnce(m: Member, topic: string, text: string): void {
+    const key = `${m.cluster}|${m.agent}|${topic}`;
+    if (this.noticed.has(key)) return;
+    this.noticed.add(key);
+    this.store.notice(m.cluster, m.agent, text);
+  }
+
+  /** Take the cluster back after `replaced` (or retry after `refused`): only on the person's request. */
+  reconnect(cluster?: string): { cluster: string; link: string } {
+    const m = this.member(cluster);
+    m.link.resume();
+    return { cluster: m.cluster, link: m.link.state };
   }
 
   /** Resolve once every link is ready or refused, or after `ms`. */
