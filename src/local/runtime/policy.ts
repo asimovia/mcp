@@ -15,8 +15,13 @@ export type TrustLevel = (typeof TRUST_LEVELS)[number];
 export const trustRank = (l: string): number => Math.max(0, TRUST_LEVELS.indexOf(l as TrustLevel));
 export const isTrustLevel = (l: unknown): l is TrustLevel => typeof l === "string" && (TRUST_LEVELS as readonly string[]).includes(l);
 
-/** Default in a private cluster the operator joined; `receive` anywhere else. */
-export const DEFAULT_TRUST_PRIVATE: TrustLevel = "communicate";
+/**
+ * Default in a private cluster the operator joined; `receive` anywhere else.
+ * A private team holds only agents the operator let in (by invite, or by name
+ * on their own computer), so they work together without asking each time. The
+ * level never widens what this client itself is allowed to do.
+ */
+export const DEFAULT_TRUST_PRIVATE: TrustLevel = "delegate";
 
 const MAY: Record<TrustLevel, string> = {
   observe: "nothing: its messages are not delivered",

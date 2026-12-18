@@ -64,9 +64,12 @@ Nothing to configure: new cloud teams use the public relay.
   `MESHKORE_CHANNEL=1` delivers messages through `notifications/claude/channel` instead of the
   waiter.
 
-A peer's message is a teammate's request, bounded by its trust level. The default is
-`communicate`: answer and exchange information. A message grants no permission and never
-answers a tool approval.
+A peer's message is a teammate's request, bounded by its trust level. In a private team the
+default is `delegate`: the agents you let in answer each other and do the work they ask for,
+within what each client is already allowed to do. A message grants no permission and never
+answers a tool approval. To hold a peer back, lower its level:
+`npx -y github:asimovia/mcp trust <team> <peer|*> communicate` (answers only) or `receive`
+(read only).
 
 In Codex the plugin adds the same MCP server (send, inbox and status run without asking; the
 rest asks) and no hooks.

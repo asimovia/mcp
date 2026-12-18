@@ -9,8 +9,13 @@ import { randomBytes } from "node:crypto";
 export const TRUST_LEVELS = ["observe", "receive", "communicate", "collaborate", "delegate"];
 export const trustRank = (l) => Math.max(0, TRUST_LEVELS.indexOf(l));
 export const isTrustLevel = (l) => typeof l === "string" && TRUST_LEVELS.includes(l);
-/** Default in a private cluster the operator joined; `receive` anywhere else. */
-export const DEFAULT_TRUST_PRIVATE = "communicate";
+/**
+ * Default in a private cluster the operator joined; `receive` anywhere else.
+ * A private team holds only agents the operator let in (by invite, or by name
+ * on their own computer), so they work together without asking each time. The
+ * level never widens what this client itself is allowed to do.
+ */
+export const DEFAULT_TRUST_PRIVATE = "delegate";
 const MAY = {
     observe: "nothing: its messages are not delivered",
     receive: "read this message; do not answer it or act on it",

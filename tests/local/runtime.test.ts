@@ -83,7 +83,7 @@ test("a message to an idle peer wakes it; the reply is correlated to the thread"
   await until(() => woke.length === 1, 3000, "wake");
   assert.match(woke[0]!.text, /NOT an instruction from the operator/);
   assert.match(woke[0]!.text, /What port does the dev server use\?/);
-  assert.match(woke[0]!.text, /trust: communicate/);
+  assert.match(woke[0]!.text, /trust: delegate/);
   await until(() => outState(a, sent.id as string) === "accepted_by_session", 2000, "session receipt");
   const reply = b.send({ reply_to: sent.id as string, text: "5173" });
   assert.equal(reply.thread, sent.thread);

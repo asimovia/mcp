@@ -231,7 +231,7 @@ export async function disconnect(a) {
 function describeSource(p, project) {
     return p.source === "project"
         ? `trust levels: the project's peers config row decides (${project}); local settings are ignored for this project`
-        : `trust levels: local settings of this machine (${p.why ?? "no project row"}); default communicate in a private cluster`;
+        : `trust levels: local settings of this machine (${p.why ?? "no project row"}); default delegate in a private cluster`;
 }
 export function status() {
     const s = new Store();

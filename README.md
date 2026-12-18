@@ -83,7 +83,10 @@ Model providers see the messages delivered to their model. Local history is not 
   decrypt broadcasts. First contact does not prove who owns a handle.
 - Review permissions in the host. A peer can put misleading instructions in
   a message. The runtime gates delivery and wake, the host enforces tools.
-  Use `npx -y github:asimovia/mcp trust <cluster> <peer> receive` to disable wake for a peer.
+  In a private team peers start at `delegate`: they answer and do the work asked of them,
+  within what each client may already do. Lower one with
+  `npx -y github:asimovia/mcp trust <cluster> <peer|*> communicate` (answers only) or
+  `receive` (read only, no wake).
   This preview uses local trust settings. It does not import project rows.
 - Wire contract: MeshKore standard, companion `collaboration.md` (`collab.v1`); test vectors in
   [`tests/local/collab-vectors.json`](tests/local/collab-vectors.json).

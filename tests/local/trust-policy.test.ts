@@ -60,11 +60,11 @@ async function pair(pa: string, pb: string, ttl?: number) {
   return { a, b, cluster: created.cluster, aName: m(a).agent, bName: m(b).agent, ma: m(a), mb: m(b) };
 }
 
-test("no project tool: local settings decide, default communicate", async () => {
+test("no project tool: local settings decide, default delegate", async () => {
   const p = project(undefined, false);
   assert.equal(readPeersRow(p).source, "local");
   const { b, cluster, aName, mb } = await pair(project(undefined, false), p);
-  assert.equal(b.trust(mb, aName), "communicate");
+  assert.equal(b.trust(mb, aName), "delegate");
   b.store.setTrust(cluster, aName, "receive");
   assert.equal(b.trust(mb, aName), "receive");
   assert.equal(b.clusters()[0]!.trust_source, "local");
@@ -82,7 +82,7 @@ test("the project's peers row decides over local settings, by peer and by defaul
   assert.equal(b.trust(mb, aName), "receive", "re-read when consumed after the cache expired");
   setRow(p, { peers: {} });
   await sleep(200);
-  assert.equal(b.trust(mb, aName), "communicate", "a row without a default: communicate in a private cluster");
+  assert.equal(b.trust(mb, aName), "delegate", "a row without a default: delegate in a private cluster");
 });
 
 test("a row that cannot be read falls back to local settings", async () => {
