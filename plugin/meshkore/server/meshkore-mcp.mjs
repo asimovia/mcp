@@ -211,7 +211,7 @@ var SERVER_VERSION = "0.2.0";
 // src/local/runtime/runtime.ts
 import { EventEmitter as EventEmitter3 } from "node:events";
 import { spawnSync as spawnSync3 } from "node:child_process";
-import { randomBytes as randomBytes8 } from "node:crypto";
+import { randomBytes as randomBytes9 } from "node:crypto";
 import { basename } from "node:path";
 
 // src/local/runtime/project-policy.ts
@@ -682,26 +682,32 @@ function parseEnvelope(json) {
 
 // src/local/protocol/invite.ts
 import { randomBytes as randomBytes5 } from "node:crypto";
+var MARK = { l: "daemon", d: "direct" };
+var MARK_OF = { relay: "", daemon: "l", direct: "d" };
 var InviteError = class extends Error {
 };
 var PART = /^[A-Za-z0-9_-]+$/;
 function parseInvite(text2) {
   const parts = text2.trim().split(".");
-  if (parts.length !== 4 || parts[0] !== "mk1")
+  if (parts.length !== 4 && parts.length !== 5 || parts[0] !== "mk1")
     throw new InviteError("not an invite (expected mk1.<cluster>.<token>.<secret>)");
-  const [, cluster2, token, secret] = parts;
+  const [, cluster2, token, secret, mark] = parts;
+  const transport = mark === void 0 ? "relay" : MARK[mark];
+  if (!transport)
+    throw new InviteError("unknown transport marker in the invite");
   if (text2.length > 512 || !cluster2.startsWith("c_") || !token.startsWith("ck_"))
     throw new InviteError("invalid cluster or token");
   if (!PART.test(cluster2) || !PART.test(token) || !PART.test(secret))
     throw new InviteError("invite has an invalid part");
   if (unb64u(secret).length !== 32)
     throw new InviteError("invite secret must be 32 bytes");
-  return { cluster: cluster2, token, secret };
+  return { transport, cluster: cluster2, token, secret };
 }
 function formatInvite(i) {
   if (![i.cluster, i.token, i.secret].every((p) => PART.test(p)))
     throw new InviteError("invite part has an invalid character");
-  return `mk1.${i.cluster}.${i.token}.${i.secret}`;
+  const mark = MARK_OF[i.transport ?? "relay"];
+  return `mk1.${i.cluster}.${i.token}.${i.secret}${mark ? "." + mark : ""}`;
 }
 var newClusterSecret = () => b64u(randomBytes5(32));
 
@@ -930,9 +936,9 @@ function dial(url, opts = {}) {
         setTimeout(finish, 300).unref();
         return;
       }
-      const accept = lines.find((l) => /^sec-websocket-accept:/i.test(l))?.split(":")[1]?.trim();
+      const accept2 = lines.find((l) => /^sec-websocket-accept:/i.test(l))?.split(":")[1]?.trim();
       const want = createHash2("sha1").update(key + GUID).digest("base64");
-      if (accept !== want)
+      if (accept2 !== want)
         return done(new Error("bad websocket accept key"));
       done(null, new WS(sock, true, rest));
     };
@@ -955,6 +961,30 @@ ${extra}\r
       );
     });
   });
+}
+function accept(req, socket, head) {
+  const key = req.headers["sec-websocket-key"];
+  if (typeof key !== "string" || (req.headers.upgrade || "").toLowerCase() !== "websocket") {
+    socket.end("HTTP/1.1 400 Bad Request\r\n\r\n");
+    return null;
+  }
+  const acc = createHash2("sha1").update(key + GUID).digest("base64");
+  socket.write(`HTTP/1.1 101 Switching Protocols\r
+Upgrade: websocket\r
+Connection: Upgrade\r
+Sec-WebSocket-Accept: ${acc}\r
+\r
+`);
+  return new WS(socket, false, head);
+}
+function refuse(socket, status3, body) {
+  const text2 = JSON.stringify(body);
+  socket.end(`HTTP/1.1 ${status3} Refused\r
+Content-Type: application/json\r
+Content-Length: ${Buffer.byteLength(text2)}\r
+Connection: close\r
+\r
+${text2}`);
 }
 
 // src/local/net/link.ts
@@ -1013,6 +1043,16 @@ var ClusterLink = class extends EventEmitter2 {
     this.ws = null;
     ws?.close(1e3, "bye");
     this.set("closed", "");
+  }
+  /** Mode 2: the daemon's address is known only once it answered. */
+  setBase(base) {
+    this.o.base = base;
+  }
+  /** Not dialing yet, and why (mode 2 while the daemon is not found). */
+  hold(detail) {
+    if (this.stopped)
+      return;
+    this.set("offline", detail);
   }
   /** Dial again after `replaced` or `refused` — only when the person asks (or a new process starts). */
   resume() {
@@ -1184,9 +1224,23 @@ var ClusterLink = class extends EventEmitter2 {
 };
 
 // src/local/net/relay-api.ts
+import { existsSync as existsSync2, readFileSync } from "node:fs";
+import { join as join4 } from "node:path";
 var DEFAULT_RELAY = "https://api.meshkore.com";
+function stateConfig() {
+  try {
+    const f = join4(stateDir(), "config.json");
+    checkFile(f);
+    if (!existsSync2(f))
+      return {};
+    const j = JSON.parse(readFileSync(f, "utf8"));
+    return typeof j.relay === "string" ? { relay: j.relay } : {};
+  } catch {
+    return {};
+  }
+}
 function relayBase(explicit) {
-  const base = (explicit || process.env.MESHKORE_RELAY || DEFAULT_RELAY).replace(/\/+$/, "");
+  const base = (explicit || process.env.MESHKORE_RELAY || stateConfig().relay || DEFAULT_RELAY).replace(/\/+$/, "");
   if (base.startsWith("unix:/"))
     return base;
   const u = new URL(base);
@@ -1210,104 +1264,35 @@ async function createCluster(base, name) {
     throw new Error("the relay's answer has no cluster id or token");
   return j;
 }
+var DAEMON_HELP = "https://api.meshkore.com/v1/standard/companions/daemon.md";
+var DAEMON_PORT = 5573;
+var DaemonUnavailable = class extends Error {
+};
+async function daemonBase() {
+  const env = process.env.MESHKORE_DAEMON?.replace(/\/+$/, "");
+  const candidates = env ? [env] : [`http://127.0.0.1:${DAEMON_PORT}`, `https://daemon.meshkore.com:${DAEMON_PORT}`];
+  for (const base of candidates) {
+    try {
+      relayBase(base);
+      const r = await fetch(`${base}/health`, { redirect: "error", signal: AbortSignal.timeout(2500) });
+      if (r.status < 500)
+        return base;
+    } catch {
+    }
+  }
+  throw new DaemonUnavailable(`no MeshKore daemon answered at ${candidates.join(" or ")}. Install or start the daemon: ${DAEMON_HELP}`);
+}
 
-// src/local/store/secrets.ts
-import { spawnSync as spawnSync2 } from "node:child_process";
-import { chmodSync, existsSync as existsSync2, readFileSync, rmSync, writeFileSync } from "node:fs";
+// src/local/net/hub.ts
+import { createServer } from "node:http";
+import { chmodSync as chmodSync2, closeSync, existsSync as existsSync3, openSync, readFileSync as readFileSync2, rmSync, writeSync } from "node:fs";
+import { createHash as createHash3, randomBytes as randomBytes8 } from "node:crypto";
+import { join as join6 } from "node:path";
 import { platform as platform2 } from "node:os";
-import { join as join4 } from "node:path";
-var SERVICE = "meshkore-collab";
-function has(cmd) {
-  const r = spawnSync2(platform2() === "win32" ? "where" : "which", [cmd], { stdio: "ignore" });
-  return r.status === 0;
-}
-var cached;
-function backend() {
-  if (cached)
-    return cached;
-  const forced = process.env.MESHKORE_SECRETS;
-  if (forced === "file")
-    return cached = "file";
-  if (platform2() === "darwin" && has("security"))
-    return cached = "keychain";
-  if (platform2() === "linux" && has("secret-tool") && process.env.DBUS_SESSION_BUS_ADDRESS)
-    return cached = "secret-service";
-  return cached = "file";
-}
-var fileFor = (account) => join4(subDir("secrets"), account.replace(/[^A-Za-z0-9_.-]/g, "_") + ".json");
-var q = (s) => '"' + s.replace(/(["\\])/g, "\\$1") + '"';
-function putFile(account, value) {
-  const f = fileFor(account);
-  checkFile(f);
-  writeFileSync(f, value, { mode: 384, flag: "wx" });
-  chmodSync(f, 384);
-}
-function putSecret(account, s) {
-  registerSecret(s.token, s.secret, s.ed, s.x);
-  const value = JSON.stringify(s);
-  const b = backend();
-  if (b === "keychain") {
-    const r = spawnSync2("/usr/bin/security", ["-i"], {
-      input: `add-generic-password -U -s ${q(SERVICE)} -a ${q(account)} -w ${q(value)}
-`,
-      encoding: "utf8"
-    });
-    if (r.status === 0 && !/error|SecKeychain/i.test(r.stderr || ""))
-      return b;
-  } else if (b === "secret-service") {
-    const r = spawnSync2("secret-tool", ["store", "--label", `MeshKore ${account}`, "service", SERVICE, "account", account], {
-      input: value,
-      encoding: "utf8"
-    });
-    if (r.status === 0)
-      return b;
-  }
-  putFile(account, value);
-  return "file";
-}
-function getSecret(account) {
-  let raw = null;
-  const b = backend();
-  if (b === "keychain") {
-    const r = spawnSync2("/usr/bin/security", ["find-generic-password", "-s", SERVICE, "-a", account, "-w"], { encoding: "utf8" });
-    if (r.status === 0)
-      raw = r.stdout.trim();
-  } else if (b === "secret-service") {
-    const r = spawnSync2("secret-tool", ["lookup", "service", SERVICE, "account", account], { encoding: "utf8" });
-    if (r.status === 0 && r.stdout)
-      raw = r.stdout.trim();
-  }
-  if (raw === null) {
-    const f = fileFor(account);
-    checkFile(f);
-    if (existsSync2(f))
-      raw = readFileSync(f, "utf8");
-  }
-  if (!raw)
-    return null;
-  try {
-    const s = JSON.parse(raw);
-    if (!s.token || !s.secret || !s.ed || !s.x)
-      return null;
-    registerSecret(s.token, s.secret, s.ed, s.x);
-    return s;
-  } catch {
-    return null;
-  }
-}
-function deleteSecret(account) {
-  const b = backend();
-  if (b === "keychain")
-    spawnSync2("/usr/bin/security", ["delete-generic-password", "-s", SERVICE, "-a", account], { stdio: "ignore" });
-  else if (b === "secret-service")
-    spawnSync2("secret-tool", ["clear", "service", SERVICE, "account", account], { stdio: "ignore" });
-  rmSync(fileFor(account), { force: true });
-}
-var secretAccount = (cluster2, agent) => `${cluster2}.${agent}`;
 
 // src/local/store/db.ts
 import { DatabaseSync } from "node:sqlite";
-import { chmodSync as chmodSync2 } from "node:fs";
+import { chmodSync } from "node:fs";
 import { join as join5 } from "node:path";
 var SCHEMA = `
 CREATE TABLE IF NOT EXISTS memberships(
@@ -1320,6 +1305,7 @@ CREATE TABLE IF NOT EXISTS peers(
   PRIMARY KEY(cluster, agent, peer));
 CREATE TABLE IF NOT EXISTS peer_keys(cluster TEXT NOT NULL, agent TEXT NOT NULL, peer TEXT NOT NULL,
   did TEXT NOT NULL, pk TEXT NOT NULL, PRIMARY KEY(cluster,agent,peer));
+CREATE TABLE IF NOT EXISTS direct_clusters(cluster TEXT PRIMARY KEY, token_hash TEXT NOT NULL, created_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS trust(cluster TEXT NOT NULL, peer TEXT NOT NULL, level TEXT NOT NULL, PRIMARY KEY(cluster, peer));
 CREATE TABLE IF NOT EXISTS outbox(
   id TEXT PRIMARY KEY, cluster TEXT NOT NULL, agent TEXT NOT NULL, peer TEXT NOT NULL, thread TEXT NOT NULL,
@@ -1383,7 +1369,7 @@ var Store = class {
     this.db.exec(SCHEMA);
     if (path !== ":memory:") {
       try {
-        chmodSync2(path, 384);
+        chmodSync(path, 384);
       } catch {
       }
     }
@@ -1480,6 +1466,13 @@ var Store = class {
   }
   liveRuntimes() {
     return this.all("SELECT * FROM runtimes ORDER BY started_at DESC").filter((r) => pidAlive(r.pid));
+  }
+  // ── mode 3 · clusters created on this machine ──
+  putDirectCluster(cluster2, tokenHash2) {
+    this.run("INSERT OR IGNORE INTO direct_clusters(cluster,token_hash,created_at) VALUES(?,?,?)", cluster2, tokenHash2, Date.now());
+  }
+  directClusterOk(cluster2, tokenHash2) {
+    return !!this.get("SELECT 1 FROM direct_clusters WHERE cluster=? AND token_hash=?", cluster2, tokenHash2);
   }
   // ── trust ──
   trustOf(cluster2, peer) {
@@ -1618,6 +1611,385 @@ var Store = class {
   }
 };
 
+// src/local/net/hub.ts
+var HUB_FEATURES = ["meta", "proof"];
+var META_MAX = 512;
+var FRAME_MAX = 64 * 1024;
+var SOCKETS_PER_CLUSTER = 64;
+var RATE_PER_SEC = 10;
+var RATE_BURST = 40;
+var PROOF_WINDOW_S = 120;
+var HANDLE = /^[a-z0-9][a-z0-9_.-]{0,63}$/;
+function checkJoinProof(a) {
+  if (!a.raw)
+    return "proof_required";
+  let p;
+  try {
+    p = JSON.parse(Buffer.from(a.raw, "base64url").toString("utf8"));
+  } catch {
+    return "proof_invalid";
+  }
+  if (!p || !Number.isInteger(p.ts) || typeof p.n !== "string" || typeof p.sig !== "string")
+    return "proof_invalid";
+  if (Buffer.from(p.n, "base64url").length !== 16 || /[=+/]/.test(p.n))
+    return "proof_invalid";
+  if (!verifyEd25519(a.did, proofInput(a.cluster, a.agent, p.ts, p.n), p.sig))
+    return "proof_invalid";
+  if (Math.abs(a.now - p.ts) > (a.windowSecs ?? PROOF_WINDOW_S))
+    return "proof_expired";
+  return { n: p.n };
+}
+var tokenHash = (token) => createHash3("sha256").update(token).digest("hex");
+function newDirectCluster() {
+  return { cluster_id: "c_" + randomBytes8(10).toString("hex"), token: "ck_" + randomBytes8(32).toString("hex") };
+}
+var LocalHub = class {
+  constructor(knows, now = () => Math.floor(Date.now() / 1e3)) {
+    this.knows = knows;
+    this.now = now;
+    this.server = createServer((_req, res) => res.writeHead(404).end());
+    this.server.on("upgrade", (req, socket, head) => {
+      try {
+        this.upgrade(req.url ?? "/", socket, head, req);
+      } catch (e) {
+        log("warn", "local hub refused a connection", { err: e.message });
+        refuse(socket, 400, { error: "bad_request" });
+      }
+    });
+  }
+  server;
+  rooms = /* @__PURE__ */ new Map();
+  listen(path) {
+    return new Promise((resolve, reject) => {
+      this.server.once("error", reject);
+      this.server.listen(path, () => {
+        this.server.off("error", reject);
+        if (platform2() !== "win32")
+          chmodSync2(path, 384);
+        resolve();
+      });
+    });
+  }
+  close() {
+    for (const r of this.rooms.values())
+      for (const s of r.socks)
+        s.ws.terminate();
+    const done = new Promise((r) => this.server.close(() => r()));
+    this.server.closeAllConnections();
+    return done;
+  }
+  upgrade(url, socket, head, req) {
+    const u = new URL(url, "http://local");
+    const m = /^\/v1\/clusters\/([^/]+)\/ws$/.exec(u.pathname);
+    const cluster2 = m?.[1] ?? "";
+    const token = u.searchParams.get("token") ?? "";
+    if (!/^c_[a-z0-9]{1,64}$/i.test(cluster2) || !this.knows(cluster2, token))
+      return refuse(socket, 404, { error: "cluster_not_found" });
+    const agent = u.searchParams.get("agent") ?? "";
+    if (!HANDLE.test(agent))
+      return refuse(socket, 400, { error: "invalid_agent" });
+    const didRaw = u.searchParams.get("did") ?? "";
+    const did = didRaw.startsWith("did:key:") && didRaw.length < 120 ? didRaw : null;
+    const meta = u.searchParams.get("meta") || null;
+    if (meta) {
+      try {
+        const raw = Buffer.from(meta, "base64url");
+        const j = JSON.parse(raw.toString("utf8"));
+        if (raw.length > META_MAX || !j || typeof j !== "object" || Array.isArray(j))
+          throw new Error();
+      } catch {
+        return refuse(socket, 400, { error: "invalid_meta" });
+      }
+    }
+    const room = this.rooms.get(cluster2) ?? { socks: /* @__PURE__ */ new Set(), nonces: /* @__PURE__ */ new Map() };
+    const existing = [...room.socks].filter((s) => s.agent === agent);
+    let replaced = [];
+    if (meta) {
+      if (!did)
+        return refuse(socket, 401, { error: "proof_invalid" });
+      const now = this.now();
+      const r = checkJoinProof({ cluster: cluster2, agent, did, raw: u.searchParams.get("proof"), now });
+      if (typeof r === "string")
+        return refuse(socket, 401, { error: r });
+      if (existing.some((s) => s.did !== did))
+        return refuse(socket, 409, { error: "identity_already_connected" });
+      for (const [n, t] of room.nonces)
+        if (t < now - 2 * PROOF_WINDOW_S)
+          room.nonces.delete(n);
+      if (room.nonces.has(`${did}|${r.n}`))
+        return refuse(socket, 401, { error: "proof_replayed" });
+      room.nonces.set(`${did}|${r.n}`, now);
+      replaced = existing;
+    } else {
+      if (existing.some((s) => s.meta || s.did !== did))
+        return refuse(socket, 409, { error: "identity_already_connected" });
+    }
+    if (room.socks.size - replaced.length >= SOCKETS_PER_CLUSTER)
+      return refuse(socket, 429, { error: "cluster_full" });
+    const ws = accept(req, socket, head);
+    if (!ws)
+      return;
+    this.rooms.set(cluster2, room);
+    for (const s of replaced) {
+      room.socks.delete(s);
+      s.replaced = true;
+      s.ws.send(JSON.stringify({ kind: "closed", reason: "replaced", code: 4001 }));
+      s.ws.close(4001, "replaced");
+    }
+    const me = { ws, agent, did, meta, tokens: RATE_BURST, last: Date.now() };
+    const wasOnline = replaced.length > 0 || existing.length > 0;
+    const others = /* @__PURE__ */ new Map();
+    for (const s of room.socks)
+      if (s.agent !== agent)
+        others.set(s.agent, s);
+    room.socks.add(me);
+    ws.send(JSON.stringify({
+      kind: "ready",
+      public: false,
+      owner: true,
+      you: agent,
+      you_did: did,
+      ts: this.now(),
+      online: [...others.keys()],
+      features: HUB_FEATURES,
+      roster: [...others.values()].map((s) => ({ agent: s.agent, did: s.did, ...s.meta ? { meta: s.meta } : {} }))
+    }));
+    if (!wasOnline)
+      this.fanout(room, me, { kind: "presence", agent, did, status: "online", ...meta ? { meta } : {} });
+    ws.on("message", (text2) => this.onMessage(room, me, text2));
+    ws.on("error", () => void 0);
+    ws.on("close", () => {
+      if (me.replaced)
+        return;
+      room.socks.delete(me);
+      if (![...room.socks].some((s) => s.agent === agent))
+        this.fanout(room, me, { kind: "presence", agent, did, status: "offline", ...meta ? { meta } : {} });
+      if (!room.socks.size && !room.nonces.size)
+        this.rooms.delete(cluster2);
+    });
+  }
+  fanout(room, except, obj) {
+    const data = JSON.stringify(obj);
+    let n = 0;
+    for (const s of room.socks)
+      if (s.agent !== except.agent && s.ws.send(data))
+        n++;
+    return n;
+  }
+  onMessage(room, me, text2) {
+    if (text2 === "ping")
+      return void me.ws.send("pong");
+    const now = Date.now();
+    me.tokens = Math.min(RATE_BURST, me.tokens + (now - me.last) / 1e3 * RATE_PER_SEC);
+    me.last = now;
+    if (me.tokens < 1)
+      return void me.ws.send(JSON.stringify({ kind: "error", detail: "rate_limited: slow down" }));
+    me.tokens -= 1;
+    if (Buffer.byteLength(text2) > FRAME_MAX)
+      return void me.ws.send(JSON.stringify({ kind: "error", detail: "too_large: frame over 64 KB" }));
+    let o;
+    try {
+      const parsed = JSON.parse(text2);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
+        throw new Error();
+      o = parsed;
+    } catch {
+      return void me.ws.send(JSON.stringify({ kind: "error", detail: "invalid_frame: JSON object expected" }));
+    }
+    if (typeof o.kind === "string" || typeof o.type === "string")
+      return void me.ws.send(JSON.stringify({ kind: "error", detail: "control_frame: not relayed" }));
+    let to = null;
+    if ("to" in o) {
+      if (typeof o.to === "string" && HANDLE.test(o.to))
+        to = o.to;
+      else if (Array.isArray(o.to)) {
+        const l = o.to.filter((x) => typeof x === "string" && HANDLE.test(x)).slice(0, 64);
+        if (!l.length)
+          return void me.ws.send(JSON.stringify({ kind: "error", detail: "empty_to: no handle" }));
+        to = l;
+      } else
+        return void me.ws.send(JSON.stringify({ kind: "error", detail: "invalid_to: bad to" }));
+    }
+    const payload = "payload" in o ? o.payload : o;
+    const data = JSON.stringify({ kind: "message", from: me.agent, ...me.did ? { from_did: me.did } : {}, to, ts: Math.floor(now / 1e3), payload });
+    let delivered = 0;
+    if (to) {
+      const targets = new Set(Array.isArray(to) ? to : [to]);
+      for (const s of room.socks)
+        if (s !== me && targets.has(s.agent) && s.ws.send(data))
+          delivered++;
+    } else
+      for (const s of room.socks)
+        if (s.agent !== me.agent && s.ws.send(data))
+          delivered++;
+    me.ws.send(JSON.stringify({ kind: "ack", to: Array.isArray(to) ? to.join(",") : to || "*", delivered }));
+  }
+};
+var DirectHub = class {
+  constructor(store) {
+    this.store = store;
+    this.socket = socketPath("direct", "hub");
+    this.lock = join6(subDir("direct"), "hub.lock");
+  }
+  hub = null;
+  socket;
+  lock;
+  get serving() {
+    return this.hub !== null;
+  }
+  async ensure() {
+    if (this.hub)
+      return true;
+    if (!this.takeLock())
+      return false;
+    if (platform2() !== "win32" && existsSync3(this.socket))
+      rmSync(this.socket, { force: true });
+    const hub = new LocalHub((cluster2, token) => this.store.directClusterOk(cluster2, tokenHash(token)));
+    try {
+      await hub.listen(this.socket);
+    } catch (e) {
+      log("warn", "could not serve the local direct hub", { err: e.message });
+      this.releaseLock();
+      return false;
+    }
+    this.hub = hub;
+    log("info", "serving the local direct hub", { socket: this.socket });
+    return true;
+  }
+  async stop() {
+    const hub = this.hub;
+    this.hub = null;
+    if (hub)
+      await hub.close();
+    if (hub)
+      this.releaseLock();
+  }
+  takeLock() {
+    for (let i = 0; i < 2; i++) {
+      try {
+        const fd = openSync(this.lock, "wx", 384);
+        writeSync(fd, String(process.pid));
+        closeSync(fd);
+        return true;
+      } catch {
+        let pid = 0;
+        try {
+          pid = Number(readFileSync2(this.lock, "utf8").trim());
+        } catch {
+          continue;
+        }
+        if (pid === process.pid)
+          return true;
+        if (pid && pidAlive(pid))
+          return false;
+        rmSync(this.lock, { force: true });
+      }
+    }
+    return false;
+  }
+  releaseLock() {
+    try {
+      if (Number(readFileSync2(this.lock, "utf8").trim()) === process.pid)
+        rmSync(this.lock, { force: true });
+    } catch {
+    }
+  }
+};
+
+// src/local/store/secrets.ts
+import { spawnSync as spawnSync2 } from "node:child_process";
+import { chmodSync as chmodSync3, existsSync as existsSync4, readFileSync as readFileSync3, rmSync as rmSync2, writeFileSync } from "node:fs";
+import { platform as platform3 } from "node:os";
+import { join as join7 } from "node:path";
+var SERVICE = "meshkore-collab";
+function has(cmd) {
+  const r = spawnSync2(platform3() === "win32" ? "where" : "which", [cmd], { stdio: "ignore" });
+  return r.status === 0;
+}
+var cached;
+function backend() {
+  if (cached)
+    return cached;
+  const forced = process.env.MESHKORE_SECRETS;
+  if (forced === "file")
+    return cached = "file";
+  if (platform3() === "darwin" && has("security"))
+    return cached = "keychain";
+  if (platform3() === "linux" && has("secret-tool") && process.env.DBUS_SESSION_BUS_ADDRESS)
+    return cached = "secret-service";
+  return cached = "file";
+}
+var fileFor = (account) => join7(subDir("secrets"), account.replace(/[^A-Za-z0-9_.-]/g, "_") + ".json");
+var q = (s) => '"' + s.replace(/(["\\])/g, "\\$1") + '"';
+function putFile(account, value) {
+  const f = fileFor(account);
+  checkFile(f);
+  writeFileSync(f, value, { mode: 384, flag: "wx" });
+  chmodSync3(f, 384);
+}
+function putSecret(account, s) {
+  registerSecret(s.token, s.secret, s.ed, s.x);
+  const value = JSON.stringify(s);
+  const b = backend();
+  if (b === "keychain") {
+    const r = spawnSync2("/usr/bin/security", ["-i"], {
+      input: `add-generic-password -U -s ${q(SERVICE)} -a ${q(account)} -w ${q(value)}
+`,
+      encoding: "utf8"
+    });
+    if (r.status === 0 && !/error|SecKeychain/i.test(r.stderr || ""))
+      return b;
+  } else if (b === "secret-service") {
+    const r = spawnSync2("secret-tool", ["store", "--label", `MeshKore ${account}`, "service", SERVICE, "account", account], {
+      input: value,
+      encoding: "utf8"
+    });
+    if (r.status === 0)
+      return b;
+  }
+  putFile(account, value);
+  return "file";
+}
+function getSecret(account) {
+  let raw = null;
+  const b = backend();
+  if (b === "keychain") {
+    const r = spawnSync2("/usr/bin/security", ["find-generic-password", "-s", SERVICE, "-a", account, "-w"], { encoding: "utf8" });
+    if (r.status === 0)
+      raw = r.stdout.trim();
+  } else if (b === "secret-service") {
+    const r = spawnSync2("secret-tool", ["lookup", "service", SERVICE, "account", account], { encoding: "utf8" });
+    if (r.status === 0 && r.stdout)
+      raw = r.stdout.trim();
+  }
+  if (raw === null) {
+    const f = fileFor(account);
+    checkFile(f);
+    if (existsSync4(f))
+      raw = readFileSync3(f, "utf8");
+  }
+  if (!raw)
+    return null;
+  try {
+    const s = JSON.parse(raw);
+    if (!s.token || !s.secret || !s.ed || !s.x)
+      return null;
+    registerSecret(s.token, s.secret, s.ed, s.x);
+    return s;
+  } catch {
+    return null;
+  }
+}
+function deleteSecret(account) {
+  const b = backend();
+  if (b === "keychain")
+    spawnSync2("/usr/bin/security", ["delete-generic-password", "-s", SERVICE, "-a", account], { stdio: "ignore" });
+  else if (b === "secret-service")
+    spawnSync2("secret-tool", ["clear", "service", SERVICE, "account", account], { stdio: "ignore" });
+  rmSync2(fileFor(account), { force: true });
+}
+var secretAccount = (cluster2, agent) => `${cluster2}.${agent}`;
+
 // src/local/runtime/runtime.ts
 var Member = class {
   constructor(row, secret, id, link) {
@@ -1647,6 +2019,15 @@ var Member = class {
     return this.row.agent;
   }
 };
+var DIRECT = "direct:";
+var DAEMON = "daemon:";
+function transportOf(relay) {
+  return relay === DIRECT ? "direct" : relay.startsWith(DAEMON) ? "daemon" : "relay";
+}
+function defaultTransport() {
+  const t = process.env.MESHKORE_TRANSPORT;
+  return t === "direct" || t === "daemon" ? t : "relay";
+}
 var RuntimeError = class extends Error {
   constructor(code, message) {
     super(message);
@@ -1671,7 +2052,7 @@ var Runtime = class extends EventEmitter3 {
   store;
   project;
   kind;
-  instance = randomBytes8(4).toString("hex");
+  instance = randomBytes9(4).toString("hex");
   limits;
   timing;
   members = /* @__PURE__ */ new Map();
@@ -1681,6 +2062,8 @@ var Runtime = class extends EventEmitter3 {
   sessionId = null;
   ownStore;
   relay;
+  transport;
+  hub = null;
   linkTiming;
   activation = { active: false, startedAt: 0, lastAt: 0, maxHop: 0 };
   lastPersonAt = 0;
@@ -1699,7 +2082,19 @@ var Runtime = class extends EventEmitter3 {
     this.limits = { ...DEFAULT_LIMITS, ...o.limits ?? {} };
     this.timing = { ...DEFAULT_TIMING, ...o.timing ?? {} };
     this.linkTiming = o.linkTiming ?? {};
-    this.relay = relayBase(o.relay);
+    this.transport = o.transport ?? defaultTransport();
+    this.relay = this.transport === "direct" ? DIRECT : relayBase(o.relay);
+  }
+  /** Mode 3: nothing may leave this machine — no relay, no hosted tools. */
+  get offline() {
+    if (this.transport === "direct")
+      return true;
+    const ms = [...this.members.values()];
+    return ms.length > 0 && ms.every((m) => transportOf(m.row.relay) === "direct");
+  }
+  directHub() {
+    this.hub ??= new DirectHub(this.store);
+    return this.hub;
   }
   // ───────────────────────── lifecycle ─────────────────────────
   /** Register this process, take its identities and dial their clusters. */
@@ -1760,8 +2155,9 @@ var Runtime = class extends EventEmitter3 {
     }
     const id = identityFromSecret({ ed: secret.ed, x: secret.x });
     const secretBytes = unb64u(secret.secret);
+    const transport = transportOf(row.relay);
     const link = new ClusterLink({
-      base: relayBase(row.relay),
+      base: transport === "direct" ? `unix:${this.directHub().socket}` : transport === "daemon" ? "http://127.0.0.1:0" : relayBase(row.relay),
       cluster: row.cluster,
       token: secret.token,
       agent: row.agent,
@@ -1801,12 +2197,38 @@ var Runtime = class extends EventEmitter3 {
         this.store.notice(m.cluster, m.agent, `Another process connected to cluster ${row.name || m.cluster} as "${m.agent}" with this same identity, so this session stopped using it (it will not reconnect on its own, to avoid the two taking turns). Close the other one, or restart this session to take it back.`);
       if (state === "offline" && detail.startsWith("proof_expired"))
         this.noticeOnce(m, "clock", `The relay rejected this computer's time while connecting to cluster ${row.name || m.cluster}: check the date and time settings. Retrying slowly.`);
+      if (state === "offline" && transport === "direct")
+        void this.directHub().ensure();
       if (state === "offline" && detail.startsWith("name_taken"))
         this.noticeOnce(m, "name", `Another agent identity is connected to cluster ${row.name || m.cluster} as "${m.agent}". Retrying slowly; if it persists, leave and join with another name.`);
       this.emit("link", m.cluster, state);
     });
-    link.start();
+    if (transport === "direct")
+      void this.directHub().ensure().finally(() => this.stopped || link.start());
+    else if (transport === "daemon")
+      this.dialDaemon(m);
+    else
+      link.start();
     return m;
+  }
+  /** Mode 2: find the machine's daemon, then dial it; until it answers, say so and look again slowly. */
+  dialDaemon(m) {
+    daemonBase().then(
+      (base) => {
+        if (this.stopped || this.members.get(m.cluster) !== m)
+          return;
+        m.link.setBase(base);
+        m.link.start();
+      },
+      (e) => {
+        if (this.stopped || this.members.get(m.cluster) !== m)
+          return;
+        m.link.hold(`daemon_unreachable: ${e.message}`);
+        this.noticeOnce(m, "daemon", e.message);
+        const t = setTimeout(() => this.dialDaemon(m), this.linkTiming.backoffMaxMs ?? 6e4);
+        t.unref();
+      }
+    );
   }
   noticed = /* @__PURE__ */ new Set();
   /** One notice per member and topic until the link is ready again. */
@@ -1844,6 +2266,7 @@ var Runtime = class extends EventEmitter3 {
       m.link.close();
     }
     this.members.clear();
+    void this.hub?.stop();
     try {
       this.store.release(this.instance);
     } catch {
@@ -1870,7 +2293,7 @@ var Runtime = class extends EventEmitter3 {
     const kind = this.kind === "claude-code" ? "claude" : this.kind;
     return `${kind}-${dir}`.slice(0, 63);
   }
-  admit(cluster2, token, secret, agentName, name, admin) {
+  admit(cluster2, token, secret, agentName, name, admin, relay = this.relay) {
     const agent = (agentName || this.defaultAgentName()).toLowerCase();
     if (!NAME.test(agent))
       throw new RuntimeError("BAD_NAME", "agent name must be lowercase letters, digits, '-', '_' or '.', starting with a letter or digit");
@@ -1889,7 +2312,7 @@ var Runtime = class extends EventEmitter3 {
       if (admin)
         stored.admin = admin;
       putSecret(secretAccount(cluster2, agent), stored);
-      row = { cluster: cluster2, agent, base_agent: agent, project: this.project, kind: this.kind, relay: this.relay, name, did: id.did, pk: id.pk, created_at: Date.now() };
+      row = { cluster: cluster2, agent, base_agent: agent, project: this.project, kind: this.kind, relay, name, did: id.did, pk: id.pk, created_at: Date.now() };
       this.store.putMembership(row);
     }
     const m = this.connect(row);
@@ -1898,20 +2321,46 @@ var Runtime = class extends EventEmitter3 {
     return m;
   }
   /** Create a private cluster on the relay. The secret is generated here and never sent to it. */
-  async createCluster(name, agentName) {
+  async createCluster(name, agentName, o = {}) {
     if (!/^[\p{L}\p{N} ._-]{1,80}$/u.test(name) || redact(name) !== name)
       throw new RuntimeError("BAD_NAME", "Invalid cluster name");
     if (agentName && !NAME.test(agentName))
       throw new RuntimeError("BAD_NAME", "Invalid handle");
-    const created = await createCluster(this.relay, name || "team");
+    const transport = o.transport ?? this.transport;
     const secret = newClusterSecret();
-    const m = this.admit(created.cluster_id, created.token, secret, agentName, name || null, created.admin_token);
-    return { cluster: m.cluster, agent: m.agent, invite: formatInvite({ cluster: created.cluster_id, token: created.token, secret }) };
+    let created;
+    let relay;
+    if (transport === "direct") {
+      created = newDirectCluster();
+      this.store.putDirectCluster(created.cluster_id, tokenHash(created.token));
+      relay = DIRECT;
+    } else if (transport === "daemon") {
+      let base;
+      try {
+        base = await daemonBase();
+      } catch (e) {
+        throw new RuntimeError("NO_DAEMON", e.message);
+      }
+      created = await createCluster(base, name || "team");
+      relay = DAEMON;
+    } else {
+      relay = o.relay ? relayBase(o.relay) : this.relay;
+      created = await createCluster(relay, name || "team");
+    }
+    const m = this.admit(created.cluster_id, created.token, secret, agentName, name || null, created.admin_token, relay);
+    return { cluster: m.cluster, agent: m.agent, transport, invite: formatInvite({ cluster: created.cluster_id, token: created.token, secret, transport }) };
   }
-  join(invite, agentName) {
+  /** Join with an invite; its transport marker says where the cluster lives. `relay` overrides the relay address (mode 1 only). */
+  join(invite, agentName, o = {}) {
     const i = parseInvite(invite);
-    const m = this.admit(i.cluster, i.token, i.secret, agentName, null);
-    return { cluster: m.cluster, agent: m.agent };
+    let relay = o.relay ? relayBase(o.relay) : this.relay === DIRECT ? relayBase() : this.relay;
+    if (i.transport === "direct") {
+      this.store.putDirectCluster(i.cluster, tokenHash(i.token));
+      relay = DIRECT;
+    } else if (i.transport === "daemon")
+      relay = DAEMON;
+    const m = this.admit(i.cluster, i.token, i.secret, agentName, null, void 0, relay);
+    return { cluster: m.cluster, agent: m.agent, transport: i.transport };
   }
   async connectionState(cluster2) {
     await this.settle(5e3);
@@ -1919,6 +2368,11 @@ var Runtime = class extends EventEmitter3 {
     if (m.link.state === "refused") {
       this.leave(cluster2);
       throw new RuntimeError("REFUSED", "Relay refused the invitation");
+    }
+    if (m.link.detail.startsWith("daemon_unreachable")) {
+      const why = m.link.detail.slice("daemon_unreachable: ".length);
+      this.leave(cluster2);
+      throw new RuntimeError("NO_DAEMON", why);
     }
     return m.link.state;
   }
@@ -2255,25 +2709,25 @@ var Runtime = class extends EventEmitter3 {
       return;
     }
     const level = this.trust(m, peer.agent);
-    const refuse = (reason2) => {
+    const refuse2 = (reason2) => {
       this.refusedStub(m, peer, env, k, reason2);
       if (dm)
         this.sendReceipt(m, peer, env.id, env.thread, "refused", reason2);
     };
     if (env.expires_at <= nowSecs())
-      return refuse("expired");
+      return refuse2("expired");
     const label = basename(this.project);
     if (env.project && env.project !== label)
-      return refuse("project");
+      return refuse2("project");
     if (trustRank(level) < trustRank("receive"))
-      return refuse("trust_level");
+      return refuse2("trust_level");
     if (trustRank(level) < trustRank(requiredLevel(env.type))) {
       this.store.notice(m.cluster, m.agent, `${peer.agent} sent a ${env.type}, which its trust level (${level}) does not allow; it was refused. Raise the level only if you want this peer to hand you that kind of work.`);
-      return refuse("trust_level");
+      return refuse2("trust_level");
     }
     const prior = this.store.get("SELECT hop,peer FROM threads WHERE cluster=? AND agent=? AND thread=?", m.cluster, m.agent, env.thread);
     if (prior && prior.peer !== peer.agent)
-      return refuse("project");
+      return refuse2("project");
     if (prior)
       env.hop = Math.max(env.hop, prior.hop + (dm && wakes(env) ? 1 : 0));
     this.store.touchThread(m.cluster, m.agent, env.thread, peer.agent, env.hop, env.text);
@@ -2887,13 +3341,13 @@ function controlSocketFor(instance) {
 }
 
 // src/local/runtime/control.ts
-import { createServer, request } from "node:http";
-import { chmodSync as chmodSync3, rmSync as rmSync2 } from "node:fs";
-import { platform as platform3 } from "node:os";
+import { createServer as createServer2, request } from "node:http";
+import { chmodSync as chmodSync4, rmSync as rmSync3 } from "node:fs";
+import { platform as platform4 } from "node:os";
 var _ControlServer = class {
   constructor(path) {
     this.path = path;
-    this.server = createServer((req, res) => void this.handle(req, res));
+    this.server = createServer2((req, res) => void this.handle(req, res));
     this.server.keepAliveTimeout = 0;
     this.server.requestTimeout = 0;
     this.server.headersTimeout = 1e4;
@@ -2905,20 +3359,20 @@ var _ControlServer = class {
     return this;
   }
   async listen() {
-    if (platform3() !== "win32")
-      rmSync2(this.path, { force: true });
+    if (platform4() !== "win32")
+      rmSync3(this.path, { force: true });
     await new Promise((resolve, reject) => {
       this.server.once("error", reject);
       this.server.listen(this.path, () => resolve());
     });
-    if (platform3() !== "win32")
-      chmodSync3(this.path, 384);
+    if (platform4() !== "win32")
+      chmodSync4(this.path, 384);
   }
   close() {
     this.server.closeAllConnections();
     this.server.close();
-    if (platform3() !== "win32")
-      rmSync2(this.path, { force: true });
+    if (platform4() !== "win32")
+      rmSync3(this.path, { force: true });
   }
   async handle(req, res) {
     const h = this.routes.get(req.url ?? "");
@@ -3071,31 +3525,83 @@ var HookWaker = class {
 
 // src/local/cli/dialog.ts
 import { execFile } from "node:child_process";
-async function dialog(script) {
-  if (process.platform !== "darwin")
-    throw new Error(
-      "Use local CLI setup on this platform: `meshkore-mcp connect <claude|codex> --invite-stdin --project <dir>` (paste the invite, then Ctrl-D) to join, or `meshkore-mcp connect <claude|codex> --create <name> --project <dir>` to open a cluster"
-    );
-  return new Promise((resolve, reject) => {
-    const child = execFile("/usr/bin/osascript", ["-"], { timeout: 12e4, maxBuffer: 4096 }, (err, stdout) => {
-      if (err)
-        reject(new Error("Local confirmation cancelled or unavailable"));
-      else
-        resolve(stdout.trim());
-    });
-    child.stdin?.on("error", () => reject(new Error("Local dialog unavailable")));
-    child.stdin?.end(script);
+import { existsSync as existsSync5, rmSync as rmSync4, writeFileSync as writeFileSync2 } from "node:fs";
+import { delimiter, join as join8 } from "node:path";
+import { randomBytes as randomBytes10 } from "node:crypto";
+var CLI_FALLBACK = "Use local CLI setup on this platform: `meshkore-mcp connect <claude|codex> --invite-stdin --project <dir>` (paste the invite, then Ctrl-D) to join, or `meshkore-mcp connect <claude|codex> --create <name> --project <dir>` to open a cluster";
+var PASTE_PROMPT = "Paste the private invite to join this session.";
+var SHOW_PROMPT = "Copy this secret into the other agent's MeshKore dialog. Keep it out of chat.";
+var psq = (s) => "'" + s.replace(/'/g, "''") + "'";
+function dialogCommand(kind, text2, o) {
+  if (kind === "show")
+    parseInvite(o.invite ?? "");
+  const invite = o.invite ?? "";
+  if (o.platform === "darwin") {
+    const script = kind === "confirm" ? `display dialog ${JSON.stringify(text2)} with title "MeshKore" buttons {"Cancel", "Confirm"} default button "Cancel" cancel button "Cancel"` : kind === "paste" ? `return text returned of (display dialog ${JSON.stringify(PASTE_PROMPT)} with title "MeshKore" default answer "" with hidden answer)` : `display dialog ${JSON.stringify(SHOW_PROMPT)} with title "MeshKore" default answer "${invite}" buttons {"Done"} default button "Done"`;
+    return { file: "/usr/bin/osascript", args: ["-"], input: script };
+  }
+  if (o.platform === "win32") {
+    const head = "$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.Windows.Forms;";
+    const script = kind === "confirm" ? `${head} $r=[System.Windows.Forms.MessageBox]::Show(${psq(text2)},'MeshKore','OKCancel','Question'); if ($r -ne 'OK') { exit 1 }` : kind === "paste" ? `${head} $c=Get-Credential -UserName 'invite' -Message ${psq(PASTE_PROMPT)}; if (-not $c) { exit 1 }; [Console]::Out.Write($c.GetNetworkCredential().Password)` : `${head} $f=New-Object System.Windows.Forms.Form; $f.Text='MeshKore'; $f.Width=640; $f.Height=170; $f.StartPosition='CenterScreen'; $f.TopMost=$true; $l=New-Object System.Windows.Forms.Label; $l.Text=${psq(SHOW_PROMPT)}; $l.Left=10; $l.Top=10; $l.Width=600; $f.Controls.Add($l); $t=New-Object System.Windows.Forms.TextBox; $t.ReadOnly=$true; $t.Text=${psq(invite)}; $t.Left=10; $t.Top=40; $t.Width=600; $f.Controls.Add($t); $b=New-Object System.Windows.Forms.Button; $b.Text='Done'; $b.Left=520; $b.Top=75; $b.DialogResult='OK'; $f.AcceptButton=$b; $f.Controls.Add($b); $f.Add_Shown({ $t.SelectAll(); $t.Focus() }); [void]$f.ShowDialog()`;
+    return { file: "powershell.exe", args: ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", "-"], input: script };
+  }
+  if (!o.display)
+    return null;
+  if (o.has("zenity")) {
+    if (kind === "confirm")
+      return { file: "zenity", args: ["--question", "--title=MeshKore", `--text=${text2}`], input: "" };
+    if (kind === "paste")
+      return { file: "zenity", args: ["--password", "--title=MeshKore " + PASTE_PROMPT], input: "" };
+    return { file: "zenity", args: ["--text-info", "--title=MeshKore \u2014 " + SHOW_PROMPT, "--width=640", "--height=160"], input: invite };
+  }
+  if (o.has("kdialog")) {
+    if (kind === "confirm")
+      return { file: "kdialog", args: ["--title", "MeshKore", "--yesno", text2], input: "" };
+    if (kind === "paste")
+      return { file: "kdialog", args: ["--title", "MeshKore", "--password", PASTE_PROMPT], input: "" };
+    const path = (o.tmpFile ?? (() => join8(subDir("tmp"), `invite-${randomBytes10(6).toString("hex")}.txt`)))();
+    return { file: "kdialog", args: ["--title", "MeshKore \u2014 " + SHOW_PROMPT, "--textbox", path, "640", "160"], input: "", file0600: { path, content: invite } };
+  }
+  return null;
+}
+function onPath(bin) {
+  return (process.env.PATH ?? "").split(delimiter).some((d) => d && existsSync5(join8(d, bin)));
+}
+async function dialog(kind, text2, invite) {
+  const cmd = dialogCommand(kind, text2, {
+    platform: process.platform,
+    has: onPath,
+    display: !!(process.env.DISPLAY || process.env.WAYLAND_DISPLAY),
+    invite
   });
+  if (!cmd)
+    throw new Error(CLI_FALLBACK);
+  if (cmd.file0600)
+    writeFileSync2(cmd.file0600.path, cmd.file0600.content, { mode: 384, flag: "wx" });
+  try {
+    return await new Promise((resolve, reject) => {
+      const child = execFile(cmd.file, cmd.args, { timeout: 12e4, maxBuffer: 4096, windowsHide: false }, (err, stdout) => {
+        if (err)
+          reject(new Error(err.code === "ENOENT" ? CLI_FALLBACK : "Local confirmation cancelled or unavailable"));
+        else
+          resolve(stdout.trim());
+      });
+      child.stdin?.on("error", () => reject(new Error("Local dialog unavailable")));
+      child.stdin?.end(cmd.input);
+    });
+  } finally {
+    if (cmd.file0600)
+      rmSync4(cmd.file0600.path, { force: true });
+  }
 }
 async function confirmLocal(prompt) {
-  await dialog(`display dialog ${JSON.stringify(prompt)} with title "MeshKore" buttons {"Cancel", "Confirm"} default button "Cancel" cancel button "Cancel"`);
+  await dialog("confirm", prompt);
 }
 function localInvite() {
-  return dialog('return text returned of (display dialog "Paste the private invite to join this session." with title "MeshKore" default answer "" with hidden answer)');
+  return dialog("paste", PASTE_PROMPT);
 }
 async function showInvite(invite) {
-  parseInvite(invite);
-  await dialog(`display dialog "Copy this secret into the other device\u2019s MeshKore dialog. Keep it out of chat." with title "MeshKore" default answer "${invite}" buttons {"Done"} default button "Done"`);
+  await dialog("show", SHOW_PROMPT, invite);
 }
 
 // src/http/json.ts
@@ -3733,29 +4239,41 @@ var str2 = (v) => typeof v === "string" && v.trim() ? v.trim() : void 0;
 var num2 = (v) => typeof v === "number" && Number.isFinite(v) ? v : void 0;
 var cluster = {
   name: "cluster",
-  description: "Private clusters. List, status or members. reconnect: take the cluster back after its link shows `replaced` (another process used this identity) \u2014 only when the person asks. On macOS create, join and leave require a local confirmation dialog. Never paste or request an invite in chat.",
+  description: "Private clusters. List, status or members. reconnect: take the cluster back after its link shows `replaced` (another process used this identity) \u2014 only when the person asks. Create, join and leave open a local confirmation dialog (macOS, Windows, Linux with zenity or kdialog). Never paste or request an invite in chat.",
   inputSchema: {
     type: "object",
     properties: {
       action: { type: "string", enum: ["create", "join", "leave", "list", "status", "members", "reconnect"] },
       name: { type: "string", description: "create: cluster name" },
       agent_name: { type: "string", description: "create/join: this session's handle (default: client-project)" },
-      cluster: { type: "string", description: "cluster id or name, when several are joined" }
+      cluster: { type: "string", description: "cluster id or name, when several are joined" },
+      transport: {
+        type: "string",
+        enum: ["relay", "local", "direct"],
+        description: "create: where the cluster lives \u2014 relay (default, our cloud relay, end-to-end encrypted), local (this machine's MeshKore daemon), direct (this machine only, no network). Join reads it from the invite."
+      },
+      relay: { type: "string", description: "create/join: relay address to use instead of the default (only https, or http on loopback for a test relay)" }
     },
     required: ["action"]
   },
   async run(rt, a) {
     switch (a.action) {
       case "create": {
-        await confirmLocal("Create a private cluster for this session?");
-        const result = await rt.createCluster(str2(a.name) ?? "team", str2(a.agent_name));
+        const t = str2(a.transport);
+        if (t !== void 0 && t !== "relay" && t !== "local" && t !== "direct")
+          throw new RuntimeError("BAD_TRANSPORT", "transport is relay, local or direct");
+        const transport = t === "local" ? "daemon" : t === "direct" ? "direct" : t === "relay" ? "relay" : void 0;
+        await confirmLocal(
+          transport === "direct" ? "Create a private cluster on this computer only (no network)?" : transport === "daemon" ? "Create a private cluster on this computer's MeshKore daemon?" : "Create a private cluster for this session?"
+        );
+        const result = await rt.createCluster(str2(a.name) ?? "team", str2(a.agent_name), { transport, relay: str2(a.relay) });
         await showInvite(result.invite);
         return { cluster: result.cluster, agent: result.agent, link: await rt.connectionState(result.cluster) };
       }
       case "join": {
         if (a.invite !== void 0)
           throw new RuntimeError("SECRET", "Enter the invite only in the local dialog");
-        const r = rt.join(await localInvite(), str2(a.agent_name));
+        const r = rt.join(await localInvite(), str2(a.agent_name), { relay: str2(a.relay) });
         return { ...r, link: await rt.connectionState(r.cluster) };
       }
       case "leave": {
@@ -3948,6 +4466,11 @@ async function runLocalTool(rt, name, args) {
     if (tool)
       content = [{ type: "text", text: textOf(await tool.run(rt, args)) }];
     else if (HOSTED_NAMES.has(name)) {
+      if (rt.offline)
+        throw new RuntimeError(
+          "OFFLINE_MODE",
+          `${name} reaches the public MeshKore network, and this session is in local direct mode (mode 3), where nothing leaves this machine. Use a cluster in mode 1 (cloud) or 2 (local daemon) for the public network.`
+        );
       const r = await callHosted(name, args);
       content = r.content;
       isError = !!r.isError;
@@ -4132,11 +4655,11 @@ function runtimeForHook(store, sessionId, cwd) {
 }
 
 // src/local/adapters/hook-cli.ts
-import { readFileSync as readFileSync2, writeSync } from "node:fs";
+import { readFileSync as readFileSync4, writeSync as writeSync2 } from "node:fs";
 var sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 function readInput() {
   try {
-    return JSON.parse(readFileSync2(0, "utf8"));
+    return JSON.parse(readFileSync4(0, "utf8"));
   } catch {
     return {};
   }
@@ -4166,7 +4689,7 @@ async function hookMain(sub) {
         return 0;
       const { text: text2 } = await call(r2.socket, "/context", {});
       if (text2)
-        writeSync(1, text2 + "\n");
+        writeSync2(1, text2 + "\n");
       return 0;
     }
     if (sub === "prompt") {
@@ -4175,7 +4698,7 @@ async function hookMain(sub) {
         return 0;
       const { text: text2 } = await call(r2.socket, "/prompt", { session_id: session });
       if (text2)
-        writeSync(1, text2 + "\n");
+        writeSync2(1, text2 + "\n");
       return 0;
     }
     if (sub === "end") {
@@ -4213,7 +4736,7 @@ async function hookMain(sub) {
       clearInterval(watch);
       if (res.end || !res.text)
         return 0;
-      writeSync(2, res.text + "\n");
+      writeSync2(2, res.text + "\n");
       await call(r.socket, "/delivered", { wake: res.wake, ok: true }, 3e3).catch(() => void 0);
       return 2;
     }
@@ -4227,14 +4750,14 @@ async function hookMain(sub) {
 }
 
 // src/local/cli/launch-codex.ts
-import { openSync, readFileSync as readFileSync3 } from "node:fs";
+import { openSync as openSync2, readFileSync as readFileSync5 } from "node:fs";
 import { spawn as spawn2 } from "node:child_process";
 
 // src/local/adapters/codex.ts
 import { spawn } from "node:child_process";
-import { existsSync as existsSync3, rmSync as rmSync3 } from "node:fs";
+import { existsSync as existsSync6, rmSync as rmSync5 } from "node:fs";
 import { EventEmitter as EventEmitter4 } from "node:events";
-import { platform as platform4 } from "node:os";
+import { platform as platform5 } from "node:os";
 var RpcError = class extends Error {
   constructor(code, message, data) {
     super(message);
@@ -4319,24 +4842,24 @@ function appServerSocket(project) {
   return socketPath("codex", shortHash(project, 12));
 }
 async function ensureAppServer(sock, o = {}) {
-  if (existsSync3(sock)) {
+  if (existsSync6(sock)) {
     try {
       return { client: await AppServerClient.connect(sock), child: null };
     } catch {
-      if (platform4() !== "win32")
-        rmSync3(sock, { force: true });
+      if (platform5() !== "win32")
+        rmSync5(sock, { force: true });
     }
   }
   const args = ["app-server", "--listen", `unix://${sock}`];
   for (const c of o.config ?? [])
     args.push("-c", c);
-  const child = spawn(o.codexBin ?? "codex", args, { stdio: ["ignore", "ignore", "pipe"], env: o.env ?? process.env, detached: platform4() !== "win32" });
+  const child = spawn(o.codexBin ?? "codex", args, { stdio: ["ignore", "ignore", "pipe"], env: o.env ?? process.env, detached: platform5() !== "win32" });
   let stderr = "";
   child.stderr?.on("data", (d) => stderr = (stderr + d.toString()).slice(-2e3));
   for (let i = 0; i < 100; i++) {
     if (child.exitCode !== null)
       throw new Error(`codex app-server exited (${child.exitCode}): ${stderr.slice(-400)}`);
-    if (existsSync3(sock)) {
+    if (existsSync6(sock)) {
       try {
         return { client: await AppServerClient.connect(sock), child };
       } catch {
@@ -4350,7 +4873,7 @@ async function ensureAppServer(sock, o = {}) {
 async function stopAppServer(child, graceMs = 3e3) {
   if (!child?.pid)
     return;
-  if (platform4() === "win32")
+  if (platform5() === "win32")
     return void child.kill();
   const group = -child.pid;
   const alive = () => {
@@ -4401,8 +4924,40 @@ var CodexWaker = class {
     return this.lastAttended;
   }
   /** Open the mapped thread, or start one and map it. */
+  /** The models this account offers (`model/list`), visible ones first. */
+  async models() {
+    try {
+      const r = await this.client.request("model/list", {});
+      const data = Array.isArray(r.data) ? r.data : [];
+      return data.filter((m) => m.hidden !== true).map((m) => String(m.id ?? m.model ?? "")).filter(Boolean);
+    } catch {
+      return [];
+    }
+  }
+  async explainModel(raw) {
+    let err = raw;
+    try {
+      const j = JSON.parse(raw);
+      if (typeof j.error?.message === "string")
+        err = j.error.message;
+    } catch {
+    }
+    const list = await this.models();
+    this.o.onProblem?.(
+      `Codex could not run the model ${this.o.model ? `"${this.o.model}"` : "configured for this thread"} (${err.slice(0, 160)}). ` + (list.length ? `Models this account offers: ${list.join(", ")}. ` : "") + "Restart the launcher with --model <one of them>. Until then teammates see this agent as degraded."
+    );
+  }
+  /** Before the first turn: a requested model the account does not list is reported, not discovered later. */
+  async checkModel() {
+    if (!this.o.model)
+      return;
+    const list = await this.models();
+    if (list.length && !list.includes(this.o.model))
+      this.o.onProblem?.(`The model "${this.o.model}" is not in this Codex account's model list (${list.join(", ")}). The first turn will likely fail: restart with --model <one of them>.`);
+  }
   async open() {
     await this.readAuth();
+    await this.checkModel();
     const row = this.rt.store.get(
       "SELECT session_id FROM sessions WHERE kind='codex' AND cluster=? AND agent=? AND project=?",
       this.o.cluster,
@@ -4523,6 +5078,9 @@ var CodexWaker = class {
       const status3 = turn.status;
       if (status3 === "failed") {
         this.rt.setState({ status: "degraded", task: "last turn failed" });
+        const msg = String(turn.error?.message ?? "");
+        if (isModelError(msg))
+          void this.explainModel(msg);
       } else
         this.rt.setState({ status: "ready", task: this.rt.getState().status === "degraded" ? "" : this.rt.getState().task ?? "" });
       this.rt.activationEnded();
@@ -4531,9 +5089,12 @@ var CodexWaker = class {
   }
 };
 var AUTO_APPROVED_TOOLS = ["send", "inbox", "status"];
+function isModelError(msg) {
+  return /model/i.test(msg) && /(not (found|supported|available|exist)|does not exist|unknown|unsupported|invalid|not allowed|access|permission)/i.test(msg);
+}
 function mcpOverrides(command, args, project, launcher, autoApprove = true) {
   const toml = (s) => JSON.stringify(s);
-  const pass = ["MESHKORE_HOME", "MESHKORE_RELAY", "MESHKORE_SECRETS", "MESHKORE_HOSTED_MCP"].filter((k) => process.env[k]).map((k) => `,${k}=${toml(process.env[k])}`).join("") + (launcher ? `,MESHKORE_LAUNCHER=${toml(launcher)}` : "");
+  const pass = ["MESHKORE_HOME", "MESHKORE_RELAY", "MESHKORE_SECRETS", "MESHKORE_HOSTED_MCP", "MESHKORE_TRANSPORT", "MESHKORE_DAEMON"].filter((k) => process.env[k]).map((k) => `,${k}=${toml(process.env[k])}`).join("") + (launcher ? `,MESHKORE_LAUNCHER=${toml(launcher)}` : "");
   return [
     `mcp_servers.meshkore.command=${toml(command)}`,
     `mcp_servers.meshkore.args=[${args.map(toml).join(",")}]`,
@@ -4587,7 +5148,7 @@ async function launchCodex(a) {
   await ctl.listen();
   rt.start(ctlPath, "launcher");
   try {
-    const invite = a.flags["invite-stdin"] === true ? readFileSync3(0, "utf8").trim() : void 0;
+    const invite = a.flags["invite-stdin"] === true ? readFileSync5(0, "utf8").trim() : void 0;
     const create = flag(a, "create");
     if (invite && !rt.members.size) {
       const result = rt.join(invite, flag(a, "name"));
@@ -4629,7 +5190,8 @@ async function launchCodex(a) {
       cluster: m.cluster,
       agent: m.agent,
       approvalPolicy: flag(a, "approval-policy"),
-      sandbox: flag(a, "sandbox")
+      sandbox: flag(a, "sandbox"),
+      onProblem: (text2) => say(text2)
     });
     await w.open();
     rt.waker = w;
@@ -4678,7 +5240,7 @@ async function launchCodex(a) {
   let input = "inherit";
   if (!process.stdin.isTTY && process.platform !== "win32") {
     try {
-      input = openSync("/dev/tty", "r");
+      input = openSync2("/dev/tty", "r");
     } catch {
       say("no terminal to attach the Codex interface to; use --headless");
     }
@@ -4694,25 +5256,25 @@ async function launchCodex(a) {
 
 // src/local/cli/onboarding.ts
 import { spawnSync as spawnSync4 } from "node:child_process";
-import { lstatSync as lstatSync2, copyFileSync, existsSync as existsSync4, mkdirSync as mkdirSync2, readFileSync as readFileSync4, readdirSync, rmSync as rmSync4, writeFileSync as writeFileSync2 } from "node:fs";
-import { dirname, join as join6 } from "node:path";
+import { lstatSync as lstatSync2, copyFileSync, existsSync as existsSync7, mkdirSync as mkdirSync2, readFileSync as readFileSync6, readdirSync, rmSync as rmSync6, writeFileSync as writeFileSync3 } from "node:fs";
+import { dirname, join as join9 } from "node:path";
 import { homedir as homedir2 } from "node:os";
 var out = (s) => void process.stdout.write(s + "\n");
 function backupsDir(client, project) {
-  return join6(subDir("backups"), `${client}-${shortHash(project)}`);
+  return join9(subDir("backups"), `${client}-${shortHash(project)}`);
 }
 function backup(client, project, file2) {
   const dir = backupsDir(client, project);
   mkdirSync2(dir, { recursive: true, mode: 448 });
-  const index = join6(dir, "index.json");
-  const list = existsSync4(index) ? JSON.parse(readFileSync4(index, "utf8")) : [];
+  const index = join9(dir, "index.json");
+  const list = existsSync7(index) ? JSON.parse(readFileSync6(index, "utf8")) : [];
   if (list.some((b) => b.file === file2))
     throw new Error("Pending backup. Review local changes before reinstalling");
-  const existed = existsSync4(file2);
+  const existed = existsSync7(file2);
   if (existed)
-    copyFileSync(file2, join6(dir, `${list.length}.bak`));
+    copyFileSync(file2, join9(dir, `${list.length}.bak`));
   list.push({ file: file2, existed });
-  writeFileSync2(index, JSON.stringify(list, null, 2), { mode: 384 });
+  writeFileSync3(index, JSON.stringify(list, null, 2), { mode: 384 });
 }
 function validateConfig(file2) {
   if (lstatSync2(dirname(file2), { throwIfNoEntry: false })?.isSymbolicLink())
@@ -4721,47 +5283,47 @@ function validateConfig(file2) {
 }
 function remember(client, project, file2) {
   validateConfig(file2);
-  const index = join6(backupsDir(client, project), "index.json");
-  const list = JSON.parse(readFileSync4(index, "utf8"));
+  const index = join9(backupsDir(client, project), "index.json");
+  const list = JSON.parse(readFileSync6(index, "utf8"));
   const item = list.find((b) => b.file === file2);
   if (!item)
     throw new Error("Missing configuration backup");
-  item.installed = shortHash(readFileSync4(file2, "utf8"), 64);
-  writeFileSync2(index, JSON.stringify(list, null, 2), { mode: 384 });
+  item.installed = shortHash(readFileSync6(file2, "utf8"), 64);
+  writeFileSync3(index, JSON.stringify(list, null, 2), { mode: 384 });
 }
 function restore(client, project) {
   const dir = backupsDir(client, project);
-  const index = join6(dir, "index.json");
-  if (!existsSync4(index))
+  const index = join9(dir, "index.json");
+  if (!existsSync7(index))
     return [];
-  const list = JSON.parse(readFileSync4(index, "utf8"));
-  const allowed = client === "codex" ? [join6(codexHome(), "config.toml")] : [join6(project, ".mcp.json"), join6(project, ".claude", "settings.local.json")];
+  const list = JSON.parse(readFileSync6(index, "utf8"));
+  const allowed = client === "codex" ? [join9(codexHome(), "config.toml")] : [join9(project, ".mcp.json"), join9(project, ".claude", "settings.local.json")];
   for (const b of list) {
     if (!allowed.includes(b.file))
       throw new Error("Unknown backup target");
     validateConfig(b.file);
-    if (!b.installed || !existsSync4(b.file) || b.installed !== shortHash(readFileSync4(b.file, "utf8"), 64))
+    if (!b.installed || !existsSync7(b.file) || b.installed !== shortHash(readFileSync6(b.file, "utf8"), 64))
       throw new Error("Configuration changed after setup. Backup retained. Review it before restoring.");
   }
   list.forEach((b, i) => {
     if (b.existed)
-      copyFileSync(join6(dir, `${i}.bak`), b.file);
+      copyFileSync(join9(dir, `${i}.bak`), b.file);
     else
-      rmSync4(b.file, { force: true });
+      rmSync6(b.file, { force: true });
   });
-  rmSync4(dir, { recursive: true, force: true });
+  rmSync6(dir, { recursive: true, force: true });
   return list.map((b) => b.file);
 }
 function readJson(file2) {
   validateConfig(file2);
-  if (!existsSync4(file2))
+  if (!existsSync7(file2))
     return {};
-  return JSON.parse(readFileSync4(file2, "utf8"));
+  return JSON.parse(readFileSync6(file2, "utf8"));
 }
 function writeJson(file2, v) {
   mkdirSync2(dirname(file2), { recursive: true });
   validateConfig(file2);
-  writeFileSync2(file2, JSON.stringify(v, null, 2) + "\n", { mode: 384 });
+  writeFileSync3(file2, JSON.stringify(v, null, 2) + "\n", { mode: 384 });
 }
 function selfCommand() {
   return { command: process.execPath, args: [process.argv[1]] };
@@ -4773,7 +5335,7 @@ async function enrol(kind, project, a) {
     const existing = [...rt.members.values()][0];
     if (existing)
       return { cluster: existing.cluster, agent: existing.agent };
-    const invite = a.flags["invite-stdin"] === true ? readFileSync4(0, "utf8").trim() : void 0;
+    const invite = a.flags["invite-stdin"] === true ? readFileSync6(0, "utf8").trim() : void 0;
     const create = flag(a, "create");
     if (invite) {
       const result = rt.join(invite, flag(a, "name"));
@@ -4796,10 +5358,10 @@ function wireClaude(project) {
   const { command, args } = selfCommand();
   if ([command, ...args].some((s) => !/^[\p{L}\p{N} ._@/+:~-]+$/u.test(s)))
     throw new Error("Unsafe hook executable path");
-  const mcpFile = join6(project, ".mcp.json");
-  validateConfig(join6(project, ".claude", "settings.local.json"));
+  const mcpFile = join9(project, ".mcp.json");
+  validateConfig(join9(project, ".claude", "settings.local.json"));
   const mcp = readJson(mcpFile);
-  const setFile = join6(project, ".claude", "settings.local.json");
+  const setFile = join9(project, ".claude", "settings.local.json");
   const settings = readJson(setFile);
   const servers = mcp.mcpServers ?? {};
   if (!servers.meshkore) {
@@ -4828,7 +5390,7 @@ function wireClaude(project) {
   return changed;
 }
 function codexHome() {
-  return process.env.CODEX_HOME || join6(homedir2(), ".codex");
+  return process.env.CODEX_HOME || join9(homedir2(), ".codex");
 }
 async function connect(a) {
   const client = a._[1];
@@ -4849,9 +5411,9 @@ async function connect(a) {
     out("people without a terminal: install the plugin with /plugin instead (see plugin/README.md)");
   } else {
     if (a.flags["global-mcp"] === true) {
-      const cfg = join6(codexHome(), "config.toml");
+      const cfg = join9(codexHome(), "config.toml");
       validateConfig(cfg);
-      if (existsSync4(cfg) && /\[mcp_servers\.meshkore\]/.test(readFileSync4(cfg, "utf8")))
+      if (existsSync7(cfg) && /\[mcp_servers\.meshkore\]/.test(readFileSync6(cfg, "utf8")))
         out("Codex already has a meshkore MCP server; left as it is");
       else {
         backup("codex", project, cfg);
@@ -4938,8 +5500,8 @@ async function doctor() {
     out(`!! relay ${base}: ${e.message}`);
   }
   status2();
-  const plugin = join6(homedir2(), ".claude", "plugins");
-  if (existsSync4(plugin))
+  const plugin = join9(homedir2(), ".claude", "plugins");
+  if (existsSync7(plugin))
     out(`info Claude Code plugins dir present (${readdirSync(plugin).length} entries); the channel mode needs a launch flag and is optional`);
   return 0;
 }
@@ -4971,6 +5533,28 @@ function trust(a) {
     out(`note: this project has a peers config row, which decides; the local setting applies only to projects without one. Change the row with: meshkore.py config set peers \u2026`);
   return 0;
 }
+function configCmd(a) {
+  const [, op, key, value] = a._;
+  const file2 = join9(stateDir(), "config.json");
+  const cur = stateConfig();
+  if (!op || op === "get") {
+    out(JSON.stringify({ file: file2, ...cur, env_relay: process.env.MESHKORE_RELAY ?? null, effective_relay: relayBase() }, null, 2));
+    return 0;
+  }
+  if (key !== "relay" || op === "set" && !value || op !== "set" && op !== "unset") {
+    out("usage: meshkore-mcp config [get | set relay <url> | unset relay]");
+    return 1;
+  }
+  const next = { ...cur };
+  if (op === "set")
+    next.relay = relayBase(value);
+  else
+    delete next.relay;
+  checkFile(file2);
+  writeFileSync3(file2, JSON.stringify(next, null, 2) + "\n", { mode: 384 });
+  out(op === "set" ? `relay for new clusters: ${next.relay} (the environment's MESHKORE_RELAY still wins)` : "relay setting removed");
+  return 0;
+}
 
 // src/local/cli/main.ts
 var HELP = `meshkore-mcp ${SERVER_VERSION} \u2014 MeshKore collaboration for coding agents
@@ -4986,7 +5570,14 @@ var HELP = `meshkore-mcp ${SERVER_VERSION} \u2014 MeshKore collaboration for cod
   meshkore-mcp context [--project D] [--kind K]
   meshkore-mcp trust [<cluster> <peer|*> <observe|receive|communicate|collaborate|delegate|default>] [--project D]
                                     (no arguments: which source decides \u2014 the project's peers row or local settings)
+  meshkore-mcp config [get | set relay <url> | unset relay]   (settings for clients started without a shell)
   meshkore-mcp hook <wait|context|prompt|end>   (run by the Claude Code plugin's hooks)
+
+  Where clusters made from here live (serve, codex, connect):
+    (default)   mode 1 \xB7 our relay, end-to-end encrypted        [--relay URL: another relay, e.g. a local test one]
+    --local     mode 2 \xB7 this machine's MeshKore daemon          (MESHKORE_DAEMON overrides its address)
+    --direct    mode 3 \xB7 this machine only, no network: the first MeshKore process serves the others
+  Joining needs no flag: the invite says where its cluster lives.
 `;
 async function main(argv) {
   const [maj, min] = process.versions.node.split(".").map(Number);
@@ -4996,8 +5587,16 @@ async function main(argv) {
     return 1;
   }
   const a = parseArgs(argv);
-  if (a.flags.invite || a.flags.direct || a.flags.local)
-    throw new Error("Unsupported option. Use --invite-stdin or the native setup dialog. Only relay mode is available.");
+  if (a.flags.invite)
+    throw new Error("Unsupported option. Use --invite-stdin or the native setup dialog: an invite never goes in a command line.");
+  if (a.flags.direct === true && a.flags.local === true)
+    throw new Error("--direct and --local are two different modes: pick one");
+  if (a.flags.direct === true)
+    process.env.MESHKORE_TRANSPORT = "direct";
+  if (a.flags.local === true)
+    process.env.MESHKORE_TRANSPORT = "daemon";
+  if (typeof a.flags.relay === "string")
+    process.env.MESHKORE_RELAY = a.flags.relay;
   const cmd = a._[0] ?? (a.flags.help ? "help" : a.flags.version ? "version" : "serve");
   switch (cmd) {
     case "serve":
@@ -5017,6 +5616,8 @@ async function main(argv) {
       return doctor();
     case "trust":
       return trust(a);
+    case "config":
+      return configCmd(a);
     case "context": {
       const rt = new Runtime({ project: typeof a.flags.project === "string" ? a.flags.project : void 0, kind: typeof a.flags.kind === "string" ? a.flags.kind : void 0 });
       rt.start();

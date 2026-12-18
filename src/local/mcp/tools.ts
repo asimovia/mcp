@@ -28,7 +28,7 @@ const num = (v: unknown): number | undefined => (typeof v === "number" && Number
 const cluster: LocalTool = {
   name: "cluster",
   description:
-    "Private clusters. List, status or members. reconnect: take the cluster back after its link shows `replaced` (another process used this identity) — only when the person asks. On macOS create, join and leave require a local confirmation dialog. Never paste or request an invite in chat.",
+    "Private clusters. List, status or members. reconnect: take the cluster back after its link shows `replaced` (another process used this identity) — only when the person asks. Create, join and leave open a local confirmation dialog (macOS, Windows, Linux with zenity or kdialog). Never paste or request an invite in chat.",
   inputSchema: {
     type: "object",
     properties: {

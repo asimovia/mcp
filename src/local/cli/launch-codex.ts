@@ -70,6 +70,7 @@ export async function launchCodex(a: Args): Promise<number> {
     const w = new CodexWaker(rt, client, {
       model, cwd: project, cluster: m.cluster, agent: m.agent,
       approvalPolicy: flag(a, "approval-policy"), sandbox: flag(a, "sandbox"),
+      onProblem: (text) => say(text),
     });
     await w.open();
     rt.waker = w;

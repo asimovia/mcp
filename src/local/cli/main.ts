@@ -7,7 +7,7 @@ import { redact } from "../log.js";
 import { serveStdio } from "../mcp/server.js";
 import { hookMain } from "../adapters/hook-cli.js";
 import { launchCodex } from "./launch-codex.js";
-import { connect, disconnect, doctor, status, trust } from "./onboarding.js";
+import { configCmd, connect, disconnect, doctor, status, trust } from "./onboarding.js";
 import { parseArgs } from "./args.js";
 import { SERVER_VERSION } from "../../config.js";
 import { instructions } from "../mcp/awareness.js";
@@ -26,6 +26,7 @@ const HELP = `meshkore-mcp ${SERVER_VERSION} — MeshKore collaboration for codi
   meshkore-mcp context [--project D] [--kind K]
   meshkore-mcp trust [<cluster> <peer|*> <observe|receive|communicate|collaborate|delegate|default>] [--project D]
                                     (no arguments: which source decides — the project's peers row or local settings)
+  meshkore-mcp config [get | set relay <url> | unset relay]   (settings for clients started without a shell)
   meshkore-mcp hook <wait|context|prompt|end>   (run by the Claude Code plugin's hooks)
 
   Where clusters made from here live (serve, codex, connect):
@@ -67,6 +68,8 @@ async function main(argv: string[]): Promise<number> {
       return doctor();
     case "trust":
       return trust(a);
+    case "config":
+      return configCmd(a);
     case "context": {
       const rt = new Runtime({ project: typeof a.flags.project === "string" ? a.flags.project : undefined, kind: typeof a.flags.kind === "string" ? a.flags.kind : undefined });
       rt.start();

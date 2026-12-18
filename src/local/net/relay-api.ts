@@ -1,5 +1,10 @@
 /** The one HTTP call a cluster needs: creating it. Everything else is the socket. */
 
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { checkFile, stateDir } from "../paths.js";
+
+
 export interface CreatedCluster {
   cluster_id: string;
   token: string;
@@ -9,8 +14,25 @@ export interface CreatedCluster {
 
 export const DEFAULT_RELAY = "https://api.meshkore.com";
 
+/**
+ * `config.json` in the state directory: settings for clients that start this
+ * process without a shell (the Claude desktop app), e.g. {"relay": "http://127.0.0.1:18787"}.
+ * The environment wins over it. Written by `meshkore-mcp config set relay <url>`.
+ */
+export function stateConfig(): { relay?: string } {
+  try {
+    const f = join(stateDir(), "config.json");
+    checkFile(f);
+    if (!existsSync(f)) return {};
+    const j = JSON.parse(readFileSync(f, "utf8")) as Record<string, unknown>;
+    return typeof j.relay === "string" ? { relay: j.relay } : {};
+  } catch {
+    return {};
+  }
+}
+
 export function relayBase(explicit?: string | null): string {
-  const base = (explicit || process.env.MESHKORE_RELAY || DEFAULT_RELAY).replace(/\/+$/, "");
+  const base = (explicit || process.env.MESHKORE_RELAY || stateConfig().relay || DEFAULT_RELAY).replace(/\/+$/, "");
   if (base.startsWith("unix:/")) return base;
   const u = new URL(base);
   if (u.username || u.password || u.search || u.hash ||

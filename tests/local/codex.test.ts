@@ -32,7 +32,7 @@ const mk = (project: string, kind: string, file?: string): InstanceType<typeof R
   return r;
 };
 
-async function setup(o: { fail?: boolean; auth?: boolean; turnMs?: number } = {}) {
+async function setup(o: { fail?: boolean; auth?: boolean; turnMs?: number; model?: string; onProblem?: (t: string) => void } = {}) {
   const peer = mk(dir("claude"), "claude-code");
   const { invite, cluster } = await peer.createCluster("cx", "claude-peer");
   const codexDir = dir("codex");
@@ -46,7 +46,7 @@ async function setup(o: { fail?: boolean; auth?: boolean; turnMs?: number } = {}
   cleanup.push(() => fake.close());
   const client = await AppServerClient.connect(sock);
   cleanup.push(() => client.close());
-  const w = new CodexWaker(codex, client, { cwd: codexDir, cluster, agent: "codex-dev" });
+  const w = new CodexWaker(codex, client, { cwd: codexDir, cluster, agent: "codex-dev", model: o.model, onProblem: o.onProblem });
   await w.open();
   codex.waker = w;
   return { peer, codex, fake, w, cluster, codexDir, dbFile, sock };
@@ -95,6 +95,17 @@ test("a failed turn sets the agent's status to degraded, and the peer sees it", 
   assert.equal(codex.getState().task, "last turn failed");
   await until(() => peer.peersOf()[0]?.status === "degraded", 15000, "peer sees degraded");
   assert.doesNotMatch(JSON.stringify(peer.peersOf()), /model not available/);
+});
+
+test("a model the account does not offer: said before the first turn and again when it fails, with the list", async () => {
+  const said: string[] = [];
+  const { peer, codex } = await setup({ fail: true, model: "gpt-6.3-astra", onProblem: (t) => said.push(t) });
+  assert.match(said[0] ?? "", /"gpt-6\.3-astra" is not in this Codex account's model list \(gpt-5\.6-luna, gpt-6-astra\)/);
+  peer.send({ to: "codex-dev", text: "hello" });
+  await until(() => said.length === 2, 3000, "explained");
+  assert.match(said[1]!, /could not run the model "gpt-6\.3-astra".*Models this account offers: gpt-5\.6-luna, gpt-6-astra\. Restart the launcher with --model/);
+  assert.doesNotMatch(said.join(" "), /internal-x/, "hidden models are not offered");
+  assert.equal(codex.getState().status, "degraded");
 });
 
 test("no login: authentication_required, and the session is never woken", async () => {

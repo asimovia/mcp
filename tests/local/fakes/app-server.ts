@@ -71,6 +71,8 @@ export class FakeAppServer {
     switch (m.method) {
       case "initialize":
         return ok({ userAgent: "fake" });
+      case "model/list":
+        return ok({ data: [{ id: "gpt-5.6-luna" }, { id: "gpt-6-astra" }, { id: "internal-x", hidden: true }] });
       case "account/read":
         return ok(this.opts.auth ? { account: { type: "chatgpt" }, requiresOpenaiAuth: true } : { account: null, requiresOpenaiAuth: true });
       case "thread/start": {

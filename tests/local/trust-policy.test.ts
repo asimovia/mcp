@@ -126,3 +126,18 @@ test("the trust command says which source is active", async () => {
   assert.match(cli(noRow), /local settings of this machine \(the project has no peers row\)/);
   assert.doesNotMatch(cli(noRow, "c_x", "y", "receive"), /note:/);
 });
+
+test("config set relay: the state directory's file is used when the environment has none; the environment wins", async () => {
+  const run = (env: Record<string, string | undefined>, ...args: string[]) =>
+    spawnSync(process.execPath, ["--import", "tsx", join(import.meta.dirname, "../../src/local/cli/main.ts"), "config", ...args], {
+      encoding: "utf8", env: { ...process.env, ...env },
+    });
+  const noEnv = { MESHKORE_RELAY: undefined } as Record<string, string | undefined>;
+  delete process.env.MESHKORE_RELAY;
+  assert.match(run(noEnv, "set", "relay", "http://127.0.0.1:18787").stdout, /relay for new clusters: http:\/\/127\.0\.0\.1:18787/);
+  assert.match(run(noEnv, "get").stdout, /"effective_relay": "http:\/\/127\.0\.0\.1:18787"/);
+  assert.match(run({ MESHKORE_RELAY: "https://other.example" }, "get").stdout, /"effective_relay": "https:\/\/other\.example"/);
+  assert.notEqual(run(noEnv, "set", "relay", "http://10.0.0.5:8787").status, 0, "plain http only on loopback");
+  run(noEnv, "unset", "relay");
+  assert.match(run(noEnv, "get").stdout, /"effective_relay": "https:\/\/api\.meshkore\.com"/);
+});

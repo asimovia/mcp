@@ -19,7 +19,7 @@ import { backend, deleteSecret, secretAccount } from "../store/secrets.js";
 import { checkFile, projectDir, stateDir, subDir, shortHash } from "../paths.js";
 import { isTrustLevel, TRUST_LEVELS } from "../runtime/policy.js";
 import { readPeersRow, type PolicySource } from "../runtime/project-policy.js";
-import { relayBase } from "../net/relay-api.js";
+import { relayBase, stateConfig } from "../net/relay-api.js";
 import { flag, type Args } from "./args.js";
 
 const out = (s: string): void => void process.stdout.write(s + "\n");
@@ -299,5 +299,27 @@ export function trust(a: Args): number {
   out(`${peer} in ${cluster}: ${level} (local setting)`);
   if (source.source === "project")
     out(`note: this project has a peers config row, which decides; the local setting applies only to projects without one. Change the row with: meshkore.py config set peers …`);
+  return 0;
+}
+
+/** `meshkore-mcp config [get | set relay <url> | unset relay]`: the state directory's config.json. */
+export function configCmd(a: Args): number {
+  const [, op, key, value] = a._;
+  const file = join(stateDir(), "config.json");
+  const cur = stateConfig();
+  if (!op || op === "get") {
+    out(JSON.stringify({ file, ...cur, env_relay: process.env.MESHKORE_RELAY ?? null, effective_relay: relayBase() }, null, 2));
+    return 0;
+  }
+  if (key !== "relay" || (op === "set" && !value) || (op !== "set" && op !== "unset")) {
+    out("usage: meshkore-mcp config [get | set relay <url> | unset relay]");
+    return 1;
+  }
+  const next = { ...cur };
+  if (op === "set") next.relay = relayBase(value); // validated: https, or http on loopback
+  else delete next.relay;
+  checkFile(file);
+  writeFileSync(file, JSON.stringify(next, null, 2) + "\n", { mode: 0o600 });
+  out(op === "set" ? `relay for new clusters: ${next.relay} (the environment's MESHKORE_RELAY still wins)` : "relay setting removed");
   return 0;
 }

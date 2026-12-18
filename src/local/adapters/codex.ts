@@ -191,7 +191,11 @@ export class CodexWaker implements Waker {
   constructor(
     private rt: Runtime,
     private client: AppServerClient,
-    private o: { model?: string; cwd: string; cluster: string; agent: string; approvalPolicy?: string; sandbox?: string },
+    private o: {
+      model?: string; cwd: string; cluster: string; agent: string; approvalPolicy?: string; sandbox?: string;
+      /** Tell the person (the launcher's terminal) about a problem only they can fix. Never sent to peers. */
+      onProblem?: (text: string) => void;
+    },
   ) {
     client.on("notification", (method, params) => this.onNotification(method, params));
     client.on("request", (method, id) => {
@@ -201,8 +205,45 @@ export class CodexWaker implements Waker {
   }
 
   /** Open the mapped thread, or start one and map it. */
+  /** The models this account offers (`model/list`), visible ones first. */
+  async models(): Promise<string[]> {
+    try {
+      const r = await this.client.request("model/list", {});
+      const data = Array.isArray(r.data) ? (r.data as Json[]) : [];
+      return data.filter((m) => m.hidden !== true).map((m) => String(m.id ?? m.model ?? "")).filter(Boolean);
+    } catch {
+      return [];
+    }
+  }
+
+  private async explainModel(raw: string): Promise<void> {
+    // Measured (codex-cli 0.154): the error is the provider's JSON, e.g. {"error":{"message":"The 'x' model is not supported…","code":"model_not_found"}}.
+    let err = raw;
+    try {
+      const j = JSON.parse(raw) as { error?: { message?: unknown } };
+      if (typeof j.error?.message === "string") err = j.error.message;
+    } catch {
+      /* plain text */
+    }
+    const list = await this.models();
+    this.o.onProblem?.(
+      `Codex could not run the model ${this.o.model ? `"${this.o.model}"` : "configured for this thread"} (${err.slice(0, 160)}). ` +
+        (list.length ? `Models this account offers: ${list.join(", ")}. ` : "") +
+        "Restart the launcher with --model <one of them>. Until then teammates see this agent as degraded.",
+    );
+  }
+
+  /** Before the first turn: a requested model the account does not list is reported, not discovered later. */
+  async checkModel(): Promise<void> {
+    if (!this.o.model) return;
+    const list = await this.models();
+    if (list.length && !list.includes(this.o.model))
+      this.o.onProblem?.(`The model "${this.o.model}" is not in this Codex account's model list (${list.join(", ")}). The first turn will likely fail: restart with --model <one of them>.`);
+  }
+
   async open(): Promise<string> {
     await this.readAuth();
+    await this.checkModel();
     const row = this.rt.store.get<{ session_id: string }>(
       "SELECT session_id FROM sessions WHERE kind='codex' AND cluster=? AND agent=? AND project=?",
       this.o.cluster, this.o.agent, this.rt.project,
@@ -318,6 +359,8 @@ export class CodexWaker implements Waker {
       const status = turn.status;
       if (status === "failed") {
         this.rt.setState({ status: "degraded", task: "last turn failed" });
+        const msg = String((turn.error as Json | undefined)?.message ?? "");
+        if (isModelError(msg)) void this.explainModel(msg);
       } else this.rt.setState({ status: "ready", task: this.rt.getState().status === "degraded" ? "" : (this.rt.getState().task ?? "") });
       // Ours or the person's (a steered message rides in it): either way the activation is over.
       this.rt.activationEnded();
@@ -340,6 +383,11 @@ export class CodexWaker implements Waker {
  * removes the exception.
  */
 export const AUTO_APPROVED_TOOLS = ["send", "inbox", "status"] as const;
+
+/** A failed turn whose error says the model cannot be used (unknown, unsupported, not available to this account). */
+export function isModelError(msg: string): boolean {
+  return /model/i.test(msg) && /(not (found|supported|available|exist)|does not exist|unknown|unsupported|invalid|not allowed|access|permission)/i.test(msg);
+}
 
 /** `-c` overrides that give the Codex threads of this app-server the MeshKore tools, scoped to it. */
 export function mcpOverrides(command: string, args: string[], project: string, launcher?: string, autoApprove = true): string[] {
