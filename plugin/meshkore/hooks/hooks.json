@@ -2,25 +2,82 @@
   "description": "MeshKore: team context at session start, wake on a peer's message (asyncRewake waiter armed at start and after each turn), pending messages on the next prompt, waiter released at session end.",
   "hooks": {
     "SessionStart": [
-      { "hooks": [
-        { "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/server/meshkore-mcp.mjs\" hook context", "timeout": 15 },
-        { "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/server/meshkore-mcp.mjs\" hook wait", "async": true, "asyncRewake": true, "timeout": 86400 }
-      ] }
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "timeout": 15,
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/server/meshkore-mcp.mjs",
+              "hook",
+              "context"
+            ]
+          },
+          {
+            "type": "command",
+            "command": "node",
+            "async": true,
+            "asyncRewake": true,
+            "timeout": 86400,
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/server/meshkore-mcp.mjs",
+              "hook",
+              "wait"
+            ]
+          }
+        ]
+      }
     ],
     "Stop": [
-      { "hooks": [
-        { "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/server/meshkore-mcp.mjs\" hook wait", "async": true, "asyncRewake": true, "timeout": 86400 }
-      ] }
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "async": true,
+            "asyncRewake": true,
+            "timeout": 86400,
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/server/meshkore-mcp.mjs",
+              "hook",
+              "wait"
+            ]
+          }
+        ]
+      }
     ],
     "UserPromptSubmit": [
-      { "hooks": [
-        { "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/server/meshkore-mcp.mjs\" hook prompt", "timeout": 10 }
-      ] }
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "timeout": 10,
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/server/meshkore-mcp.mjs",
+              "hook",
+              "prompt"
+            ]
+          }
+        ]
+      }
     ],
     "SessionEnd": [
-      { "hooks": [
-        { "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/server/meshkore-mcp.mjs\" hook end", "timeout": 5 }
-      ] }
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "timeout": 5,
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/server/meshkore-mcp.mjs",
+              "hook",
+              "end"
+            ]
+          }
+        ]
+      }
     ]
   }
 }

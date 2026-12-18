@@ -1,0 +1,14 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": false,
+    "rootDir": "src",
+    "outDir": "plugin/meshkore/server/lib",
+    "removeComments": false,
+    "declaration": false,
+    "sourceMap": false,
+    "types": ["node"],
+    "lib": ["ES2022"]
+  },
+  "include": ["src/local/**/*.ts"]
+}

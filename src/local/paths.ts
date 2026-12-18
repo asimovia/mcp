@@ -9,7 +9,8 @@ import { isAbsolute, join } from "node:path";
 import { createHash } from "node:crypto";
 
 export function stateDir(): string {
-  const env = process.env.MESHKORE_HOME;
+  // The plugin's "home" option (Claude Code sets it for the MCP server and the hooks) counts when the environment has none.
+  const env = process.env.MESHKORE_HOME || process.env.CLAUDE_PLUGIN_OPTION_HOME;
   let dir: string;
   if (env && env.trim()) dir = env.trim();
   else if (platform() === "darwin") dir = join(homedir(), "Library", "Application Support", "MeshKore", "collab");

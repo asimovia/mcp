@@ -17,7 +17,7 @@ export const DEFAULT_RELAY = "https://api.meshkore.com";
 /**
  * `config.json` in the state directory: settings for clients that start this
  * process without a shell (the Claude desktop app), e.g. {"relay": "http://127.0.0.1:18787"}.
- * The environment wins over it. Written by `meshkore-mcp config set relay <url>`.
+ * The environment (MESHKORE_RELAY, then the plugin's "relay" option) wins over it. Written by `meshkore-mcp config set relay <url>`.
  */
 export function stateConfig(): { relay?: string } {
   try {
@@ -32,7 +32,7 @@ export function stateConfig(): { relay?: string } {
 }
 
 export function relayBase(explicit?: string | null): string {
-  const base = (explicit || process.env.MESHKORE_RELAY || stateConfig().relay || DEFAULT_RELAY).replace(/\/+$/, "");
+  const base = (explicit || process.env.MESHKORE_RELAY || process.env.CLAUDE_PLUGIN_OPTION_RELAY || stateConfig().relay || DEFAULT_RELAY).replace(/\/+$/, "");
   if (base.startsWith("unix:/")) return base;
   const u = new URL(base);
   if (u.username || u.password || u.search || u.hash ||
