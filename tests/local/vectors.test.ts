@@ -38,7 +38,7 @@ test("vectors: a receiver opens the dm and the group frame from the file alone",
   assert.deepEqual(verifyMeta(secret, INPUTS.cluster_id, INPUTS.a.agent, file.identities.a.did, file.meta.a.param), { kind: "claude-code", pk: file.identities.a.pk });
   assert.equal(verifyMeta(Buffer.from(file.must_fail[2].secret, "base64url"), INPUTS.cluster_id, INPUTS.a.agent, file.identities.a.did, file.meta.a.param), null);
   assert.equal(verifyMeta(secret, INPUTS.cluster_id, "impostor", file.identities.a.did, file.meta.a.param), null);
-  assert.deepEqual(parseInvite(file.invite), { cluster: INPUTS.cluster_id, token: INPUTS.join_token, secret: INPUTS.cluster_secret });
+  assert.deepEqual(parseInvite(file.invite), { transport: "relay", cluster: INPUTS.cluster_id, token: INPUTS.join_token, secret: INPUTS.cluster_secret });
 });
 
 test("presence binds the cluster, kind and signing key, and direct keys are cluster scoped", () => {

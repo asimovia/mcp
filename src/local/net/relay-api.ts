@@ -33,3 +33,31 @@ export async function createCluster(base: string, name: string): Promise<Created
   if (!j.cluster_id || !j.token || !/^c_[a-z0-9_-]{1,64}$/i.test(j.cluster_id) || !/^ck_[a-z0-9_-]{1,128}$/i.test(j.token)) throw new Error("the relay's answer has no cluster id or token");
   return j as CreatedCluster;
 }
+
+/** Where to get the MeshKore daemon, for the error that says it is missing. */
+export const DAEMON_HELP = "https://api.meshkore.com/v1/standard/companions/daemon.md";
+/** The centralized daemon's port (one per machine). */
+export const DAEMON_PORT = 5573;
+
+export class DaemonUnavailable extends Error {}
+
+/**
+ * Mode 2: the machine's MeshKore daemon, as the other pieces find it —
+ * `MESHKORE_DAEMON` when set, else the centralized daemon's port, plain HTTP on
+ * loopback first and then its TLS name (a daemon with its TLS bundle refuses
+ * plain HTTP). The first that answers `/health` wins.
+ */
+export async function daemonBase(): Promise<string> {
+  const env = process.env.MESHKORE_DAEMON?.replace(/\/+$/, "");
+  const candidates = env ? [env] : [`http://127.0.0.1:${DAEMON_PORT}`, `https://daemon.meshkore.com:${DAEMON_PORT}`];
+  for (const base of candidates) {
+    try {
+      relayBase(base);
+      const r = await fetch(`${base}/health`, { redirect: "error", signal: AbortSignal.timeout(2500) });
+      if (r.status < 500) return base;
+    } catch {
+      /* next */
+    }
+  }
+  throw new DaemonUnavailable(`no MeshKore daemon answered at ${candidates.join(" or ")}. Install or start the daemon: ${DAEMON_HELP}`);
+}

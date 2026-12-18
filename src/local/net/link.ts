@@ -118,6 +118,17 @@ export class ClusterLink extends EventEmitter<LinkEvents> {
     this.set("closed", "");
   }
 
+  /** Mode 2: the daemon's address is known only once it answered. */
+  setBase(base: string): void {
+    this.o.base = base;
+  }
+
+  /** Not dialing yet, and why (mode 2 while the daemon is not found). */
+  hold(detail: string): void {
+    if (this.stopped) return;
+    this.set("offline", detail);
+  }
+
   /** Dial again after `replaced` or `refused` — only when the person asks (or a new process starts). */
   resume(): void {
     if (this.stopped || (this.state !== "replaced" && this.state !== "refused")) return;

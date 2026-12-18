@@ -30,9 +30,10 @@ import {
   type ReceiptStage,
   type Reference,
 } from "../protocol/envelope.js";
-import { formatInvite, newClusterSecret, parseInvite } from "../protocol/invite.js";
+import { formatInvite, newClusterSecret, parseInvite, type Transport } from "../protocol/invite.js";
 import { ClusterLink, type Frame, type LinkTiming } from "../net/link.js";
-import { createCluster, relayBase } from "../net/relay-api.js";
+import { createCluster, daemonBase, relayBase } from "../net/relay-api.js";
+import { DirectHub, newDirectCluster, tokenHash } from "../net/hub.js";
 import { deleteSecret, getSecret, putSecret, secretAccount, type MembershipSecret } from "../store/secrets.js";
 import { Store, type InboxRow, type MembershipRow, type OutboxRow } from "../store/db.js";
 import { nowSecs, unb64u } from "../util/enc.js";
@@ -118,6 +119,19 @@ export interface RuntimeOptions {
   relay?: string;
   /** How long the project's `peers` row is cached (default one minute). */
   policyTtlMs?: number;
+  /** Where new clusters are made: our relay (mode 1), the machine's daemon (2) or this machine's processes (3). */
+  transport?: Transport;
+}
+
+/** The `relay` column of a membership: a URL (mode 1), `daemon:` (mode 2) or `direct:` (mode 3). */
+const DIRECT = "direct:";
+const DAEMON = "daemon:";
+export function transportOf(relay: string): Transport {
+  return relay === DIRECT ? "direct" : relay.startsWith(DAEMON) ? "daemon" : "relay";
+}
+export function defaultTransport(): Transport {
+  const t = process.env.MESHKORE_TRANSPORT;
+  return t === "direct" || t === "daemon" ? t : "relay";
 }
 
 export interface SendArgs {
@@ -178,6 +192,8 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
   sessionId: string | null = null;
   private ownStore: boolean;
   private relay: string;
+  readonly transport: Transport;
+  private hub: DirectHub | null = null;
   private linkTiming: Partial<LinkTiming>;
   private activation = { active: false, startedAt: 0, lastAt: 0, maxHop: 0 };
   private lastPersonAt = 0;
@@ -197,7 +213,21 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
     this.limits = { ...DEFAULT_LIMITS, ...(o.limits ?? {}) };
     this.timing = { ...DEFAULT_TIMING, ...(o.timing ?? {}) };
     this.linkTiming = o.linkTiming ?? {};
-    this.relay = relayBase(o.relay);
+    this.transport = o.transport ?? defaultTransport();
+    // Mode 3 never needs (or reads) a relay address.
+    this.relay = this.transport === "direct" ? DIRECT : relayBase(o.relay);
+  }
+
+  /** Mode 3: nothing may leave this machine — no relay, no hosted tools. */
+  get offline(): boolean {
+    if (this.transport === "direct") return true;
+    const ms = [...this.members.values()];
+    return ms.length > 0 && ms.every((m) => transportOf(m.row.relay) === "direct");
+  }
+
+  private directHub(): DirectHub {
+    this.hub ??= new DirectHub(this.store);
+    return this.hub;
   }
 
   // ───────────────────────── lifecycle ─────────────────────────
@@ -256,8 +286,9 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
     }
     const id = identityFromSecret({ ed: secret.ed, x: secret.x });
     const secretBytes = unb64u(secret.secret);
+    const transport = transportOf(row.relay);
     const link = new ClusterLink({
-      base: relayBase(row.relay),
+      base: transport === "direct" ? `unix:${this.directHub().socket}` : transport === "daemon" ? "http://127.0.0.1:0" : relayBase(row.relay),
       cluster: row.cluster,
       token: secret.token,
       agent: row.agent,
@@ -289,12 +320,34 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
         this.store.notice(m.cluster, m.agent, `Another process connected to cluster ${row.name || m.cluster} as "${m.agent}" with this same identity, so this session stopped using it (it will not reconnect on its own, to avoid the two taking turns). Close the other one, or restart this session to take it back.`);
       if (state === "offline" && detail.startsWith("proof_expired"))
         this.noticeOnce(m, "clock", `The relay rejected this computer's time while connecting to cluster ${row.name || m.cluster}: check the date and time settings. Retrying slowly.`);
+      // Mode 3: whoever notices the hub is gone tries to serve it.
+      if (state === "offline" && transport === "direct") void this.directHub().ensure();
       if (state === "offline" && detail.startsWith("name_taken"))
         this.noticeOnce(m, "name", `Another agent identity is connected to cluster ${row.name || m.cluster} as "${m.agent}". Retrying slowly; if it persists, leave and join with another name.`);
       this.emit("link", m.cluster, state);
     });
-    link.start();
+    if (transport === "direct") void this.directHub().ensure().finally(() => this.stopped || link.start());
+    else if (transport === "daemon") this.dialDaemon(m);
+    else link.start();
     return m;
+  }
+
+  /** Mode 2: find the machine's daemon, then dial it; until it answers, say so and look again slowly. */
+  private dialDaemon(m: Member): void {
+    daemonBase().then(
+      (base) => {
+        if (this.stopped || this.members.get(m.cluster) !== m) return;
+        m.link.setBase(base);
+        m.link.start();
+      },
+      (e: Error) => {
+        if (this.stopped || this.members.get(m.cluster) !== m) return;
+        m.link.hold(`daemon_unreachable: ${e.message}`);
+        this.noticeOnce(m, "daemon", e.message);
+        const t = setTimeout(() => this.dialDaemon(m), this.linkTiming.backoffMaxMs ?? 60_000);
+        t.unref();
+      },
+    );
   }
 
   private noticed = new Set<string>();
@@ -331,6 +384,7 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
       m.link.close();
     }
     this.members.clear();
+    void this.hub?.stop();
     try {
       this.store.release(this.instance);
     } catch {
@@ -358,7 +412,7 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
     return `${kind}-${dir}`.slice(0, 63);
   }
 
-  private admit(cluster: string, token: string, secret: string, agentName: string | undefined, name: string | null, admin?: string): Member {
+  private admit(cluster: string, token: string, secret: string, agentName: string | undefined, name: string | null, admin?: string, relay = this.relay): Member {
     const agent = (agentName || this.defaultAgentName()).toLowerCase();
     if (!NAME.test(agent)) throw new RuntimeError("BAD_NAME", "agent name must be lowercase letters, digits, '-', '_' or '.', starting with a letter or digit");
     if (this.members.has(cluster)) throw new RuntimeError("ALREADY_JOINED", `this session is already in cluster ${cluster} as ${this.members.get(cluster)?.agent}`);
@@ -373,7 +427,7 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
       const stored: MembershipSecret & { admin?: string } = { token, secret, ed: id.secret.ed, x: id.secret.x };
       if (admin) stored.admin = admin;
       putSecret(secretAccount(cluster, agent), stored);
-      row = { cluster, agent, base_agent: agent, project: this.project, kind: this.kind, relay: this.relay, name, did: id.did, pk: id.pk, created_at: Date.now() };
+      row = { cluster, agent, base_agent: agent, project: this.project, kind: this.kind, relay, name, did: id.did, pk: id.pk, created_at: Date.now() };
       this.store.putMembership(row);
     }
     const m = this.connect(row);
@@ -382,19 +436,49 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
   }
 
   /** Create a private cluster on the relay. The secret is generated here and never sent to it. */
-  async createCluster(name: string, agentName?: string): Promise<{ cluster: string; agent: string; invite: string }> {
+  async createCluster(
+    name: string,
+    agentName?: string,
+    o: { transport?: Transport; relay?: string } = {},
+  ): Promise<{ cluster: string; agent: string; invite: string; transport: Transport }> {
     if (!/^[\p{L}\p{N} ._-]{1,80}$/u.test(name) || redact(name) !== name) throw new RuntimeError("BAD_NAME", "Invalid cluster name");
     if (agentName && !NAME.test(agentName)) throw new RuntimeError("BAD_NAME", "Invalid handle");
-    const created = await createCluster(this.relay, name || "team");
+    const transport = o.transport ?? this.transport;
     const secret = newClusterSecret();
-    const m = this.admit(created.cluster_id, created.token, secret, agentName, name || null, created.admin_token);
-    return { cluster: m.cluster, agent: m.agent, invite: formatInvite({ cluster: created.cluster_id, token: created.token, secret }) };
+    let created: { cluster_id: string; token: string; admin_token?: string };
+    let relay: string;
+    if (transport === "direct") {
+      // Made on this machine: nothing is asked of any server.
+      created = newDirectCluster();
+      this.store.putDirectCluster(created.cluster_id, tokenHash(created.token));
+      relay = DIRECT;
+    } else if (transport === "daemon") {
+      let base: string;
+      try {
+        base = await daemonBase();
+      } catch (e) {
+        throw new RuntimeError("NO_DAEMON", (e as Error).message);
+      }
+      created = await createCluster(base, name || "team");
+      relay = DAEMON;
+    } else {
+      relay = o.relay ? relayBase(o.relay) : this.relay;
+      created = await createCluster(relay, name || "team");
+    }
+    const m = this.admit(created.cluster_id, created.token, secret, agentName, name || null, created.admin_token, relay);
+    return { cluster: m.cluster, agent: m.agent, transport, invite: formatInvite({ cluster: created.cluster_id, token: created.token, secret, transport }) };
   }
 
-  join(invite: string, agentName?: string): { cluster: string; agent: string } {
+  /** Join with an invite; its transport marker says where the cluster lives. `relay` overrides the relay address (mode 1 only). */
+  join(invite: string, agentName?: string, o: { relay?: string } = {}): { cluster: string; agent: string; transport: Transport } {
     const i = parseInvite(invite);
-    const m = this.admit(i.cluster, i.token, i.secret, agentName, null);
-    return { cluster: m.cluster, agent: m.agent };
+    let relay = o.relay ? relayBase(o.relay) : this.relay === DIRECT ? relayBase() : this.relay;
+    if (i.transport === "direct") {
+      this.store.putDirectCluster(i.cluster, tokenHash(i.token));
+      relay = DIRECT;
+    } else if (i.transport === "daemon") relay = DAEMON;
+    const m = this.admit(i.cluster, i.token, i.secret, agentName, null, undefined, relay);
+    return { cluster: m.cluster, agent: m.agent, transport: i.transport };
   }
 
   async connectionState(cluster: string): Promise<string> {
@@ -403,6 +487,11 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
     if (m.link.state === "refused") {
       this.leave(cluster);
       throw new RuntimeError("REFUSED", "Relay refused the invitation");
+    }
+    if (m.link.detail.startsWith("daemon_unreachable")) {
+      const why = m.link.detail.slice("daemon_unreachable: ".length);
+      this.leave(cluster);
+      throw new RuntimeError("NO_DAEMON", why);
     }
     return m.link.state;
   }

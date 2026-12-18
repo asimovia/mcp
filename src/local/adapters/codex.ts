@@ -345,7 +345,7 @@ export const AUTO_APPROVED_TOOLS = ["send", "inbox", "status"] as const;
 export function mcpOverrides(command: string, args: string[], project: string, launcher?: string, autoApprove = true): string[] {
   const toml = (s: string): string => JSON.stringify(s);
   // The tools' server must find this launcher's state: pass the runtime's own settings through.
-  const pass = ["MESHKORE_HOME", "MESHKORE_RELAY", "MESHKORE_SECRETS", "MESHKORE_HOSTED_MCP"]
+  const pass = ["MESHKORE_HOME", "MESHKORE_RELAY", "MESHKORE_SECRETS", "MESHKORE_HOSTED_MCP", "MESHKORE_TRANSPORT", "MESHKORE_DAEMON"]
     .filter((k) => process.env[k])
     .map((k) => `,${k}=${toml(process.env[k] as string)}`)
     .join("") + (launcher ? `,MESHKORE_LAUNCHER=${toml(launcher)}` : "");

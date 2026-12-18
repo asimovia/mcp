@@ -27,6 +27,12 @@ const HELP = `meshkore-mcp ${SERVER_VERSION} — MeshKore collaboration for codi
   meshkore-mcp trust [<cluster> <peer|*> <observe|receive|communicate|collaborate|delegate|default>] [--project D]
                                     (no arguments: which source decides — the project's peers row or local settings)
   meshkore-mcp hook <wait|context|prompt|end>   (run by the Claude Code plugin's hooks)
+
+  Where clusters made from here live (serve, codex, connect):
+    (default)   mode 1 · our relay, end-to-end encrypted        [--relay URL: another relay, e.g. a local test one]
+    --local     mode 2 · this machine's MeshKore daemon          (MESHKORE_DAEMON overrides its address)
+    --direct    mode 3 · this machine only, no network: the first MeshKore process serves the others
+  Joining needs no flag: the invite says where its cluster lives.
 `;
 
 async function main(argv: string[]): Promise<number> {
@@ -36,7 +42,12 @@ async function main(argv: string[]): Promise<number> {
     return 1;
   }
   const a = parseArgs(argv);
-  if (a.flags.invite || a.flags.direct || a.flags.local) throw new Error("Unsupported option. Use --invite-stdin or the native setup dialog. Only relay mode is available.");
+  if (a.flags.invite) throw new Error("Unsupported option. Use --invite-stdin or the native setup dialog: an invite never goes in a command line.");
+  if (a.flags.direct === true && a.flags.local === true) throw new Error("--direct and --local are two different modes: pick one");
+  // Mode 3 (--direct) or mode 2 (--local) for clusters made from here; inherited by the processes this one starts.
+  if (a.flags.direct === true) process.env.MESHKORE_TRANSPORT = "direct";
+  if (a.flags.local === true) process.env.MESHKORE_TRANSPORT = "daemon";
+  if (typeof a.flags.relay === "string") process.env.MESHKORE_RELAY = a.flags.relay;
   const cmd = a._[0] ?? (a.flags.help ? "help" : a.flags.version ? "version" : "serve");
   switch (cmd) {
     case "serve":

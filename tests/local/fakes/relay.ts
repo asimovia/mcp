@@ -9,8 +9,6 @@ import { createServer, type Server } from "node:http";
 import { randomBytes } from "node:crypto";
 import type { AddressInfo } from "node:net";
 import { accept, refuse, type WS } from "../../../src/local/net/ws.js";
-import { verifyEd25519 } from "../../../src/local/crypto/keys.js";
-import { proofInput } from "../../../src/local/net/link.js";
 
 interface Sock {
   replaced?: boolean;
@@ -32,21 +30,8 @@ export interface FakeRelayOptions {
   now?: () => number;
 }
 
-/** The relay's proof check except the nonce memory: an error code, or the accepted proof's nonce. */
-export function checkJoinProof(a: { cluster: string; agent: string; did: string; raw: string | null; now: number; windowSecs?: number }): string | { n: string } {
-  if (!a.raw) return "proof_required";
-  let p: { ts?: unknown; n?: unknown; sig?: unknown };
-  try {
-    p = JSON.parse(Buffer.from(a.raw, "base64url").toString("utf8"));
-  } catch {
-    return "proof_invalid";
-  }
-  if (!Number.isInteger(p.ts) || typeof p.n !== "string" || typeof p.sig !== "string") return "proof_invalid";
-  if (Buffer.from(p.n, "base64url").length !== 16 || /[=+/]/.test(p.n)) return "proof_invalid";
-  if (!verifyEd25519(a.did, proofInput(a.cluster, a.agent, p.ts as number, p.n), p.sig)) return "proof_invalid";
-  if (Math.abs(a.now - (p.ts as number)) > (a.windowSecs ?? 120)) return "proof_expired";
-  return { n: p.n };
-}
+export { checkJoinProof } from "../../../src/local/net/hub.js";
+import { checkJoinProof } from "../../../src/local/net/hub.js";
 
 export class FakeRelay {
   server: Server;

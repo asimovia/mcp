@@ -1,0 +1,299 @@
+/**
+ * Mode 3 · local direct: the meeting point served by one of the machine's own
+ * MCP processes, on a unix socket (a named pipe on Windows) in the state
+ * directory. No cloud, no daemon, no network.
+ *
+ * It speaks the relay's cluster protocol (collaboration.md §3) so the link,
+ * the sealing and the runtime are the same code in every mode: `ready` with
+ * `features` and `roster`, `presence`, `message`, `ack`, `error`, `closed`;
+ * `meta` ≤ 512 bytes; the join proof (AC-7) for members with `meta`, with
+ * takeover by the same identity (`closed` frame + close 4001) and 409 for
+ * another identity under the name. Frames are bounded in size and rate.
+ *
+ * Election: the process that holds `hub.lock` (exclusive create, with its pid;
+ * a lock whose pid is gone is taken over) serves; when it exits, its sockets
+ * close, the other links back off and re-dial, and the next runtime to try
+ * the lock serves. Clusters are created on the machine: the hub accepts a
+ * cluster whose token hash is in the shared store (`direct_clusters`).
+ *
+ * Access: the socket is 0600 in a 0700 directory owned by this user, so on
+ * macOS and Linux only this user (and root) can connect. Node cannot read a
+ * unix peer's credentials, so there is no second check per connection.
+ */
+
+import { createServer, type Server } from "node:http";
+import { chmodSync, closeSync, existsSync, openSync, readFileSync, rmSync, writeSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { join } from "node:path";
+import { platform } from "node:os";
+import { accept, refuse, type WS } from "./ws.js";
+import { proofInput } from "./link.js";
+import { verifyEd25519 } from "../crypto/keys.js";
+import { socketPath, subDir } from "../paths.js";
+import { pidAlive, type Store } from "../store/db.js";
+import { log } from "../log.js";
+
+export const HUB_FEATURES = ["meta", "proof"];
+const META_MAX = 512;
+const FRAME_MAX = 64 * 1024;
+const SOCKETS_PER_CLUSTER = 64;
+const RATE_PER_SEC = 10;
+const RATE_BURST = 40;
+const PROOF_WINDOW_S = 120;
+const HANDLE = /^[a-z0-9][a-z0-9_.-]{0,63}$/;
+
+/** The relay's proof check except the nonce memory: an error code, or the accepted proof's nonce. */
+export function checkJoinProof(a: { cluster: string; agent: string; did: string; raw: string | null; now: number; windowSecs?: number }): string | { n: string } {
+  if (!a.raw) return "proof_required";
+  let p: { ts?: unknown; n?: unknown; sig?: unknown };
+  try {
+    p = JSON.parse(Buffer.from(a.raw, "base64url").toString("utf8"));
+  } catch {
+    return "proof_invalid";
+  }
+  if (!p || !Number.isInteger(p.ts) || typeof p.n !== "string" || typeof p.sig !== "string") return "proof_invalid";
+  if (Buffer.from(p.n, "base64url").length !== 16 || /[=+/]/.test(p.n)) return "proof_invalid";
+  if (!verifyEd25519(a.did, proofInput(a.cluster, a.agent, p.ts as number, p.n), p.sig)) return "proof_invalid";
+  if (Math.abs(a.now - (p.ts as number)) > (a.windowSecs ?? PROOF_WINDOW_S)) return "proof_expired";
+  return { n: p.n };
+}
+
+export const tokenHash = (token: string): string => createHash("sha256").update(token).digest("hex");
+
+/** A new cluster made on this machine: id and token in the relay's shapes, never sent anywhere. */
+export function newDirectCluster(): { cluster_id: string; token: string } {
+  return { cluster_id: "c_" + randomBytes(10).toString("hex"), token: "ck_" + randomBytes(32).toString("hex") };
+}
+
+interface Sock {
+  ws: WS;
+  agent: string;
+  did: string | null;
+  meta: string | null;
+  replaced?: boolean;
+  tokens: number;
+  last: number;
+}
+
+interface Room {
+  socks: Set<Sock>;
+  nonces: Map<string, number>;
+}
+
+/** The cluster protocol over a local socket. `knows(cluster, token)` says whether the token opens that cluster. */
+export class LocalHub {
+  private server: Server;
+  private rooms = new Map<string, Room>();
+
+  constructor(private knows: (cluster: string, token: string) => boolean, private now = (): number => Math.floor(Date.now() / 1000)) {
+    this.server = createServer((_req, res) => res.writeHead(404).end());
+    this.server.on("upgrade", (req, socket, head) => {
+      try {
+        this.upgrade(req.url ?? "/", socket, head, req);
+      } catch (e) {
+        log("warn", "local hub refused a connection", { err: (e as Error).message });
+        refuse(socket, 400, { error: "bad_request" });
+      }
+    });
+  }
+
+  listen(path: string): Promise<void> {
+    return new Promise((resolve, reject) => {
+      this.server.once("error", reject);
+      this.server.listen(path, () => {
+        this.server.off("error", reject);
+        if (platform() !== "win32") chmodSync(path, 0o600);
+        resolve();
+      });
+    });
+  }
+
+  close(): Promise<void> {
+    for (const r of this.rooms.values()) for (const s of r.socks) s.ws.terminate();
+    const done = new Promise<void>((r) => this.server.close(() => r()));
+    this.server.closeAllConnections();
+    return done;
+  }
+
+  private upgrade(url: string, socket: import("node:stream").Duplex, head: Buffer, req: import("node:http").IncomingMessage): void {
+    const u = new URL(url, "http://local");
+    const m = /^\/v1\/clusters\/([^/]+)\/ws$/.exec(u.pathname);
+    const cluster = m?.[1] ?? "";
+    const token = u.searchParams.get("token") ?? "";
+    if (!/^c_[a-z0-9]{1,64}$/i.test(cluster) || !this.knows(cluster, token)) return refuse(socket, 404, { error: "cluster_not_found" });
+    const agent = u.searchParams.get("agent") ?? "";
+    if (!HANDLE.test(agent)) return refuse(socket, 400, { error: "invalid_agent" });
+    const didRaw = u.searchParams.get("did") ?? "";
+    const did = didRaw.startsWith("did:key:") && didRaw.length < 120 ? didRaw : null;
+    const meta = u.searchParams.get("meta") || null;
+    if (meta) {
+      try {
+        const raw = Buffer.from(meta, "base64url");
+        const j = JSON.parse(raw.toString("utf8")) as unknown;
+        if (raw.length > META_MAX || !j || typeof j !== "object" || Array.isArray(j)) throw new Error();
+      } catch {
+        return refuse(socket, 400, { error: "invalid_meta" });
+      }
+    }
+    const room = this.rooms.get(cluster) ?? { socks: new Set<Sock>(), nonces: new Map<string, number>() };
+    const existing = [...room.socks].filter((s) => s.agent === agent);
+    let replaced: Sock[] = [];
+    if (meta) {
+      if (!did) return refuse(socket, 401, { error: "proof_invalid" });
+      const now = this.now();
+      const r = checkJoinProof({ cluster, agent, did, raw: u.searchParams.get("proof"), now });
+      if (typeof r === "string") return refuse(socket, 401, { error: r });
+      if (existing.some((s) => s.did !== did)) return refuse(socket, 409, { error: "identity_already_connected" });
+      for (const [n, t] of room.nonces) if (t < now - 2 * PROOF_WINDOW_S) room.nonces.delete(n);
+      if (room.nonces.has(`${did}|${r.n}`)) return refuse(socket, 401, { error: "proof_replayed" });
+      room.nonces.set(`${did}|${r.n}`, now);
+      replaced = existing;
+    } else {
+      if (existing.some((s) => s.meta || s.did !== did)) return refuse(socket, 409, { error: "identity_already_connected" });
+    }
+    if (room.socks.size - replaced.length >= SOCKETS_PER_CLUSTER) return refuse(socket, 429, { error: "cluster_full" });
+    const ws = accept(req, socket, head);
+    if (!ws) return;
+    this.rooms.set(cluster, room);
+    for (const s of replaced) {
+      room.socks.delete(s);
+      s.replaced = true;
+      s.ws.send(JSON.stringify({ kind: "closed", reason: "replaced", code: 4001 }));
+      s.ws.close(4001, "replaced");
+    }
+    const me: Sock = { ws, agent, did, meta, tokens: RATE_BURST, last: Date.now() };
+    const wasOnline = replaced.length > 0 || existing.length > 0;
+    const others = new Map<string, Sock>();
+    for (const s of room.socks) if (s.agent !== agent) others.set(s.agent, s);
+    room.socks.add(me);
+    ws.send(JSON.stringify({
+      kind: "ready", public: false, owner: true, you: agent, you_did: did, ts: this.now(), online: [...others.keys()], features: HUB_FEATURES,
+      roster: [...others.values()].map((s) => ({ agent: s.agent, did: s.did, ...(s.meta ? { meta: s.meta } : {}) })),
+    }));
+    if (!wasOnline) this.fanout(room, me, { kind: "presence", agent, did, status: "online", ...(meta ? { meta } : {}) });
+    ws.on("message", (text) => this.onMessage(room, me, text));
+    ws.on("error", () => undefined);
+    ws.on("close", () => {
+      if (me.replaced) return;
+      room.socks.delete(me);
+      if (![...room.socks].some((s) => s.agent === agent)) this.fanout(room, me, { kind: "presence", agent, did, status: "offline", ...(meta ? { meta } : {}) });
+      if (!room.socks.size && !room.nonces.size) this.rooms.delete(cluster);
+    });
+  }
+
+  private fanout(room: Room, except: Sock, obj: unknown): number {
+    const data = JSON.stringify(obj);
+    let n = 0;
+    for (const s of room.socks) if (s.agent !== except.agent && s.ws.send(data)) n++;
+    return n;
+  }
+
+  private onMessage(room: Room, me: Sock, text: string): void {
+    if (text === "ping") return void me.ws.send("pong");
+    const now = Date.now();
+    me.tokens = Math.min(RATE_BURST, me.tokens + ((now - me.last) / 1000) * RATE_PER_SEC);
+    me.last = now;
+    if (me.tokens < 1) return void me.ws.send(JSON.stringify({ kind: "error", detail: "rate_limited: slow down" }));
+    me.tokens -= 1;
+    if (Buffer.byteLength(text) > FRAME_MAX) return void me.ws.send(JSON.stringify({ kind: "error", detail: "too_large: frame over 64 KB" }));
+    let o: Record<string, unknown>;
+    try {
+      const parsed = JSON.parse(text) as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error();
+      o = parsed as Record<string, unknown>;
+    } catch {
+      return void me.ws.send(JSON.stringify({ kind: "error", detail: "invalid_frame: JSON object expected" }));
+    }
+    if (typeof o.kind === "string" || typeof o.type === "string") return void me.ws.send(JSON.stringify({ kind: "error", detail: "control_frame: not relayed" }));
+    let to: string | string[] | null = null;
+    if ("to" in o) {
+      if (typeof o.to === "string" && HANDLE.test(o.to)) to = o.to;
+      else if (Array.isArray(o.to)) {
+        const l = o.to.filter((x): x is string => typeof x === "string" && HANDLE.test(x)).slice(0, 64);
+        if (!l.length) return void me.ws.send(JSON.stringify({ kind: "error", detail: "empty_to: no handle" }));
+        to = l;
+      } else return void me.ws.send(JSON.stringify({ kind: "error", detail: "invalid_to: bad to" }));
+    }
+    const payload = "payload" in o ? o.payload : o;
+    const data = JSON.stringify({ kind: "message", from: me.agent, ...(me.did ? { from_did: me.did } : {}), to, ts: Math.floor(now / 1000), payload });
+    let delivered = 0;
+    if (to) {
+      const targets = new Set(Array.isArray(to) ? to : [to]);
+      for (const s of room.socks) if (s !== me && targets.has(s.agent) && s.ws.send(data)) delivered++;
+    } else for (const s of room.socks) if (s.agent !== me.agent && s.ws.send(data)) delivered++;
+    me.ws.send(JSON.stringify({ kind: "ack", to: Array.isArray(to) ? to.join(",") : to || "*", delivered }));
+  }
+}
+
+/**
+ * One per process: serve the machine's hub if no live process does.
+ * `ensure()` is cheap to call again (on start, and whenever a direct link drops).
+ */
+export class DirectHub {
+  private hub: LocalHub | null = null;
+  readonly socket: string;
+  private lock: string;
+
+  constructor(private store: Store) {
+    this.socket = socketPath("direct", "hub");
+    this.lock = join(subDir("direct"), "hub.lock");
+  }
+
+  get serving(): boolean {
+    return this.hub !== null;
+  }
+
+  async ensure(): Promise<boolean> {
+    if (this.hub) return true;
+    if (!this.takeLock()) return false;
+    if (platform() !== "win32" && existsSync(this.socket)) rmSync(this.socket, { force: true }); // stale: the lock was free
+    const hub = new LocalHub((cluster, token) => this.store.directClusterOk(cluster, tokenHash(token)));
+    try {
+      await hub.listen(this.socket);
+    } catch (e) {
+      log("warn", "could not serve the local direct hub", { err: (e as Error).message });
+      this.releaseLock();
+      return false;
+    }
+    this.hub = hub;
+    log("info", "serving the local direct hub", { socket: this.socket });
+    return true;
+  }
+
+  async stop(): Promise<void> {
+    const hub = this.hub;
+    this.hub = null;
+    if (hub) await hub.close();
+    if (hub) this.releaseLock();
+  }
+
+  private takeLock(): boolean {
+    for (let i = 0; i < 2; i++) {
+      try {
+        const fd = openSync(this.lock, "wx", 0o600);
+        writeSync(fd, String(process.pid));
+        closeSync(fd);
+        return true;
+      } catch {
+        let pid = 0;
+        try {
+          pid = Number(readFileSync(this.lock, "utf8").trim());
+        } catch {
+          continue;
+        }
+        if (pid === process.pid) return true;
+        if (pid && pidAlive(pid)) return false;
+        rmSync(this.lock, { force: true }); // its holder is gone
+      }
+    }
+    return false;
+  }
+
+  private releaseLock(): void {
+    try {
+      if (Number(readFileSync(this.lock, "utf8").trim()) === process.pid) rmSync(this.lock, { force: true });
+    } catch {
+      /* gone */
+    }
+  }
+}

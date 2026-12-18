@@ -40,6 +40,11 @@ export async function runLocalTool(rt: Runtime, name: string, args: Json): Promi
     if (redact(input) !== input) throw new RuntimeError("SECRET", "Do not pass credentials to tools");
     if (tool) content = [{ type: "text", text: textOf(await tool.run(rt, args)) }];
     else if (HOSTED_NAMES.has(name)) {
+      if (rt.offline)
+        throw new RuntimeError(
+          "OFFLINE_MODE",
+          `${name} reaches the public MeshKore network, and this session is in local direct mode (mode 3), where nothing leaves this machine. Use a cluster in mode 1 (cloud) or 2 (local daemon) for the public network.`,
+        );
       const r = await callHosted(name, args);
       content = r.content as Content;
       isError = !!r.isError;

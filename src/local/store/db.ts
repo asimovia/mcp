@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS peers(
   PRIMARY KEY(cluster, agent, peer));
 CREATE TABLE IF NOT EXISTS peer_keys(cluster TEXT NOT NULL, agent TEXT NOT NULL, peer TEXT NOT NULL,
   did TEXT NOT NULL, pk TEXT NOT NULL, PRIMARY KEY(cluster,agent,peer));
+CREATE TABLE IF NOT EXISTS direct_clusters(cluster TEXT PRIMARY KEY, token_hash TEXT NOT NULL, created_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS trust(cluster TEXT NOT NULL, peer TEXT NOT NULL, level TEXT NOT NULL, PRIMARY KEY(cluster, peer));
 CREATE TABLE IF NOT EXISTS outbox(
   id TEXT PRIMARY KEY, cluster TEXT NOT NULL, agent TEXT NOT NULL, peer TEXT NOT NULL, thread TEXT NOT NULL,
@@ -233,6 +234,14 @@ export class Store {
   }
   liveRuntimes(): RuntimeRow[] {
     return this.all<RuntimeRow>("SELECT * FROM runtimes ORDER BY started_at DESC").filter((r) => pidAlive(r.pid));
+  }
+
+  // ── mode 3 · clusters created on this machine ──
+  putDirectCluster(cluster: string, tokenHash: string): void {
+    this.run("INSERT OR IGNORE INTO direct_clusters(cluster,token_hash,created_at) VALUES(?,?,?)", cluster, tokenHash, Date.now());
+  }
+  directClusterOk(cluster: string, tokenHash: string): boolean {
+    return !!this.get("SELECT 1 FROM direct_clusters WHERE cluster=? AND token_hash=?", cluster, tokenHash);
   }
 
   // ── trust ──

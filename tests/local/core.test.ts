@@ -53,7 +53,7 @@ test("sealing: additional data binds kind, sender and recipient", () => {
 test("invite: parse, format and refuse malformed ones", () => {
   const secret = newClusterSecret();
   const s = formatInvite({ cluster: "c_1", token: "ck_ab", secret });
-  assert.deepEqual(parseInvite(` ${s}\n`), { cluster: "c_1", token: "ck_ab", secret });
+  assert.deepEqual(parseInvite(` ${s}\n`), { transport: "relay", cluster: "c_1", token: "ck_ab", secret });
   for (const bad of ["mk2.c.t.s", "mk1.c.t", `mk1.c_1.ck_ab.${secret}.x`, "mk1.c_1.ck_ab.AAAA", `mk1.c 1.ck.${secret}`])
     assert.throws(() => parseInvite(bad), InviteError);
 });

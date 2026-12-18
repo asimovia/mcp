@@ -36,20 +36,33 @@ const cluster: LocalTool = {
       name: { type: "string", description: "create: cluster name" },
       agent_name: { type: "string", description: "create/join: this session's handle (default: client-project)" },
       cluster: { type: "string", description: "cluster id or name, when several are joined" },
+      transport: {
+        type: "string",
+        enum: ["relay", "local", "direct"],
+        description: "create: where the cluster lives — relay (default, our cloud relay, end-to-end encrypted), local (this machine's MeshKore daemon), direct (this machine only, no network). Join reads it from the invite.",
+      },
+      relay: { type: "string", description: "create/join: relay address to use instead of the default (only https, or http on loopback for a test relay)" },
     },
     required: ["action"],
   },
   async run(rt, a) {
     switch (a.action) {
       case "create": {
-        await confirmLocal("Create a private cluster for this session?");
-        const result = await rt.createCluster(str(a.name) ?? "team", str(a.agent_name));
+        const t = str(a.transport);
+        if (t !== undefined && t !== "relay" && t !== "local" && t !== "direct") throw new RuntimeError("BAD_TRANSPORT", "transport is relay, local or direct");
+        const transport = t === "local" ? "daemon" : t === "direct" ? "direct" : t === "relay" ? "relay" : undefined;
+        await confirmLocal(
+          transport === "direct" ? "Create a private cluster on this computer only (no network)?"
+          : transport === "daemon" ? "Create a private cluster on this computer's MeshKore daemon?"
+          : "Create a private cluster for this session?",
+        );
+        const result = await rt.createCluster(str(a.name) ?? "team", str(a.agent_name), { transport, relay: str(a.relay) });
         await showInvite(result.invite);
         return { cluster: result.cluster, agent: result.agent, link: await rt.connectionState(result.cluster) };
       }
       case "join": {
         if (a.invite !== undefined) throw new RuntimeError("SECRET", "Enter the invite only in the local dialog");
-        const r = rt.join(await localInvite(), str(a.agent_name));
+        const r = rt.join(await localInvite(), str(a.agent_name), { relay: str(a.relay) });
         return { ...r, link: await rt.connectionState(r.cluster) };
       }
       case "leave": {
