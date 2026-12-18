@@ -73,13 +73,13 @@ Model providers see the messages delivered to their model. Local history is not 
 
 - Never put an invite in chat, tool arguments, a URL or command arguments.
   It is entered in a local dialog. Without one, pipe it from a trusted
-  secret manager into `npx @meshkore/mcp connect claude --invite-stdin` (or `codex`).
+  secret manager into `npx -y github:asimovia/mcp connect claude --invite-stdin` (or `codex`).
 - Verify each first-contact DID outside the cluster. A changed identity is
   blocked. Recreate the cluster to rotate credentials. Cluster members can
   decrypt broadcasts. First contact does not prove who owns a handle.
 - Review permissions in the host. A peer can put misleading instructions in
   a message. The runtime gates delivery and wake, the host enforces tools.
-  Use `npx @meshkore/mcp trust <cluster> <peer> receive` to disable wake for a peer.
+  Use `npx -y github:asimovia/mcp trust <cluster> <peer> receive` to disable wake for a peer.
   This preview uses local trust settings. It does not import project rows.
 - Wire contract: MeshKore standard, companion `collaboration.md` (`collab.v1`); test vectors in
   [`tests/local/collab-vectors.json`](tests/local/collab-vectors.json).

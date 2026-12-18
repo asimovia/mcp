@@ -14,4 +14,4 @@ into the chat. To start a team instead: "Create a MeshKore team called my-team";
 the invite to give to the other agents.
 
 Codex reads new messages on its next turn. To be woken while idle, start Codex with
-`npx @meshkore/mcp codex` instead of `codex`.
+`npx -y github:asimovia/mcp codex` instead of `codex`.

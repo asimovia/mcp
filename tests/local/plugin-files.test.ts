@@ -108,10 +108,14 @@ test("one version everywhere: package, server, both plugin manifests, and the np
   assert.equal(SERVER_VERSION, pkg.version);
   assert.equal(claude.version, pkg.version);
   assert.equal(codex.version, pkg.version);
-  assert.deepEqual(Object.keys(pkg.bin), ["meshkore"]); // one bin, so `npx @meshkore/mcp` knows what to run
+  // One bin, the plugin's committed entry: `npx github:asimovia/mcp` runs it with no build step
+  // (no prepare/prepack script, so npm installs no devDependencies for a git spec).
+  assert.deepEqual(pkg.bin, { meshkore: "plugin/meshkore/server/meshkore-mcp.mjs" });
+  for (const s of ["prepare", "prepack", "postinstall", "install", "preinstall"]) assert.equal(pkg.scripts[s], undefined, s);
+  assert.ok(pkg.files.includes("plugin/meshkore/server/"));
   const srv = JSON.parse(readFileSync(join(PLUGIN, codex.mcpServers), "utf8")).mcpServers.meshkore;
   assert.equal(srv.command, "npx");
-  assert.deepEqual(srv.args, ["-y", `--package=${pkg.name}@${pkg.version}`, "meshkore"]);
+  assert.deepEqual(srv.args, ["-y", "--package=github:asimovia/mcp", "meshkore"]);
 });
 
 test("the Codex plugin uses no ${...} placeholders and no Claude hooks (Codex expands neither; measured on codex-cli 0.154)", () => {

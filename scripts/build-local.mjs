@@ -36,7 +36,11 @@ execFileSync(process.execPath, ["node_modules/typescript/bin/tsc", "-p", "tsconf
 writeFileSync(`${next}/package.json`, '{ "type": "module" }\n');
 writeFileSync(
   `${server}/meshkore-mcp.mjs.next`,
-  "#!/usr/bin/env node\n// The plugin's entry point: the readable modules compiled from src/local (see scripts/build-local.mjs).\nimport \"./lib/local/cli/main.js\";\n",
+  "#!/usr/bin/env node\n// The entry point (plugin and package bin): the readable modules compiled from src/local (see scripts/build-local.mjs).\n" +
+    "// Node 22 flags node:sqlite as experimental on stderr; that line is noise in a hook or an MCP server's log.\n" +
+    "process.removeAllListeners(\"warning\");\n" +
+    "process.on(\"warning\", (w) => { if (w.name !== \"ExperimentalWarning\") process.stderr.write(`${w.name}: ${w.message}\\n`); });\n" +
+    "await import(\"./lib/local/cli/main.js\");\n",
 );
 
 // Everything built: swap in.

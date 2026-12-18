@@ -2,7 +2,7 @@
   "mcpServers": {
     "meshkore": {
       "command": "npx",
-      "args": ["-y", "--package=@meshkore/mcp@0.3.0", "meshkore"],
+      "args": ["-y", "--package=github:asimovia/mcp", "meshkore"],
       "env": { "MESHKORE_KIND": "codex" },
       "env_vars": ["MESHKORE_HOME", "MESHKORE_RELAY", "MESHKORE_SECRETS"],
       "startup_timeout_sec": 90,

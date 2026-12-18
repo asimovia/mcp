@@ -18,7 +18,7 @@ session from the end of its next turn on; the team summary at start appears from
 
 Then ask Codex: "join my MeshKore team" (a dialog asks for the invite) or "create a MeshKore team".
 Codex sees new messages on its next turn. To have an idle Codex woken when a teammate writes,
-start it with `npx @meshkore/mcp codex` instead of `codex`.
+start it with `npx -y github:asimovia/mcp codex` instead of `codex`.
 
 ## Use (Claude Code)
 
@@ -27,7 +27,7 @@ start it with `npx @meshkore/mcp codex` instead of `codex`.
 - `/meshkore:join` asks for an invite in a local dialog. `/meshkore:status` shows the team and the
   link state. `/meshkore:leave` removes the membership.
 - Dialogs: macOS (osascript), Windows (PowerShell), Linux (zenity or kdialog). Without one, the
-  error gives the terminal command (`npx @meshkore/mcp connect … --invite-stdin`).
+  error gives the terminal command (`npx -y github:asimovia/mcp connect … --invite-stdin`).
 
 Three connection modes, chosen when the cluster is created; the invite carries it:
 
@@ -64,7 +64,7 @@ rest asks) and no hooks.
 
 In Claude Code everything runs locally as `node server/meshkore-mcp.mjs`. That file loads the
 readable modules in `server/lib/`, compiled from `src/local/` of the repository. In Codex the
-same server runs from the npm package `@meshkore/mcp` (pinned version, fetched once by `npx`).
+same server runs from this repository (`npx -y --package=github:asimovia/mcp meshkore`, cached after the first start; nothing is built on install).
 No dependencies, no telemetry.
 
 **Mode 1, to the relay** (`api.meshkore.com`):

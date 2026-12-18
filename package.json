@@ -33,8 +33,7 @@
     "test": "node --import tsx --test --test-timeout=30000 'tests/**/*.test.ts'",
     "check": "npm run typecheck && npm test",
     "vectors": "tsx scripts/collab-vectors.ts",
-    "build:local": "node scripts/build-local.mjs",
-    "prepack": "npm run build:local"
+    "build:local": "node scripts/build-local.mjs"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20250101.0",
@@ -45,10 +44,10 @@
     "wrangler": "^3.90.0"
   },
   "bin": {
-    "meshkore": "dist/meshkore-mcp.mjs"
+    "meshkore": "plugin/meshkore/server/meshkore-mcp.mjs"
   },
   "files": [
-    "dist/meshkore-mcp.mjs",
+    "plugin/meshkore/server/",
     "README.md",
     "LICENSE"
   ]
