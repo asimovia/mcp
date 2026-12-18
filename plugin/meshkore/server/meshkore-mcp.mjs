@@ -4207,7 +4207,7 @@ async function hookMain(sub) {
 }
 
 // src/local/cli/launch-codex.ts
-import { readFileSync as readFileSync3 } from "node:fs";
+import { openSync, readFileSync as readFileSync3 } from "node:fs";
 import { spawn as spawn2 } from "node:child_process";
 
 // src/local/adapters/codex.ts
@@ -4655,7 +4655,15 @@ async function launchCodex(a) {
     say(`headless; attach an interface with: codex resume ${waker.threadId} --remote unix://${sock}`);
     return new Promise(() => void 0);
   }
-  const tui = spawn2(codexBin, ["resume", waker.threadId, "--remote", `unix://${sock}`, "-C", project], { stdio: "inherit" });
+  let input = "inherit";
+  if (!process.stdin.isTTY && process.platform !== "win32") {
+    try {
+      input = openSync("/dev/tty", "r");
+    } catch {
+      say("no terminal to attach the Codex interface to; use --headless");
+    }
+  }
+  const tui = spawn2(codexBin, ["resume", waker.threadId, "--remote", `unix://${sock}`, "-C", project], { stdio: [input, "inherit", "inherit"] });
   return new Promise((resolve) => {
     tui.on("exit", (code) => {
       void stop(code ?? 0);

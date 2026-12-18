@@ -5,7 +5,7 @@
  * `--headless` keeps it running without the interface (automation, tests).
  */
 
-import { readFileSync } from "node:fs";
+import { openSync, readFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { ControlServer } from "../runtime/control.js";
 import { Runtime, controlSocketFor } from "../runtime/runtime.js";
@@ -115,7 +115,17 @@ export async function launchCodex(a: Args): Promise<number> {
     say(`headless; attach an interface with: codex resume ${waker.threadId} --remote unix://${sock}`);
     return new Promise<number>(() => undefined);
   }
-  const tui = spawn(codexBin, ["resume", waker.threadId as string, "--remote", `unix://${sock}`, "-C", project], { stdio: "inherit" });
+  // With --invite-stdin our stdin is the (finished) pipe the invite came from:
+  // give the interface the terminal instead.
+  let input: "inherit" | number = "inherit";
+  if (!process.stdin.isTTY && process.platform !== "win32") {
+    try {
+      input = openSync("/dev/tty", "r");
+    } catch {
+      say("no terminal to attach the Codex interface to; use --headless");
+    }
+  }
+  const tui = spawn(codexBin, ["resume", waker.threadId as string, "--remote", `unix://${sock}`, "-C", project], { stdio: [input, "inherit", "inherit"] });
   return new Promise<number>((resolve) => {
     tui.on("exit", (code) => {
       void stop(code ?? 0);
