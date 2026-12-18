@@ -30,7 +30,7 @@ import { accept, refuse, type WS } from "./ws.js";
 import { proofInput } from "./link.js";
 import { verifyEd25519 } from "../crypto/keys.js";
 import { socketPath, subDir } from "../paths.js";
-import { pidAlive, type Store } from "../store/db.js";
+import { Store, pidAlive } from "../store/db.js";
 import { log } from "../log.js";
 
 export const HUB_FEATURES = ["meta", "proof"];
@@ -225,46 +225,89 @@ export class LocalHub {
   }
 }
 
+/** The hub this process serves, shared by all its runtimes (they may come and go). */
+const served = new Map<string, { hub: LocalHub; store: Store; users: Set<DirectHub> }>();
+/** An election in progress in this process: later callers wait for it instead of starting a second hub. */
+const electing = new Map<string, Promise<boolean>>();
+
 /**
- * One per process: serve the machine's hub if no live process does.
- * `ensure()` is cheap to call again (on start, and whenever a direct link drops).
+ * Per runtime: make sure the machine's hub is served — by this process if no
+ * live process does. `ensure()` is cheap to call again (on start, and whenever
+ * a direct link drops). The hub keeps its own store handle, so a runtime that
+ * stops (and closes its store) never pulls it from under the others.
  */
 export class DirectHub {
-  private hub: LocalHub | null = null;
   readonly socket: string;
   private lock: string;
+  private using = false;
+  private stopped = false;
 
-  constructor(private store: Store) {
+  constructor() {
     this.socket = socketPath("direct", "hub");
     this.lock = join(subDir("direct"), "hub.lock");
   }
 
   get serving(): boolean {
-    return this.hub !== null;
+    return this.using;
   }
 
   async ensure(): Promise<boolean> {
-    if (this.hub) return true;
-    if (!this.takeLock()) return false;
+    if (this.stopped) return false; // its runtime stopped while an election was still running
+    const mine = served.get(this.socket);
+    if (mine) {
+      mine.users.add(this);
+      this.using = true;
+      return true;
+    }
+    const running = electing.get(this.socket);
+    if (running) {
+      await running;
+      return served.has(this.socket) ? this.ensure() : false;
+    }
+    const attempt = this.serve();
+    electing.set(this.socket, attempt);
+    try {
+      return await attempt;
+    } finally {
+      electing.delete(this.socket);
+    }
+  }
+
+  private async serve(): Promise<boolean> {
+    if (this.stopped || !this.takeLock()) return false;
     if (platform() !== "win32" && existsSync(this.socket)) rmSync(this.socket, { force: true }); // stale: the lock was free
-    const hub = new LocalHub((cluster, token) => this.store.directClusterOk(cluster, tokenHash(token)));
+    const store = new Store();
+    const hub = new LocalHub((cluster, token) => store.directClusterOk(cluster, tokenHash(token)));
     try {
       await hub.listen(this.socket);
     } catch (e) {
       log("warn", "could not serve the local direct hub", { err: (e as Error).message });
+      store.close();
       this.releaseLock();
       return false;
     }
-    this.hub = hub;
+    served.set(this.socket, { hub, store, users: new Set(this.stopped ? [] : [this]) });
+    if (this.stopped) {
+      served.delete(this.socket);
+      await hub.close();
+      store.close();
+      this.releaseLock();
+      return false;
+    }
+    this.using = true;
     log("info", "serving the local direct hub", { socket: this.socket });
     return true;
   }
 
   async stop(): Promise<void> {
-    const hub = this.hub;
-    this.hub = null;
-    if (hub) await hub.close();
-    if (hub) this.releaseLock();
+    this.stopped = true;
+    const mine = served.get(this.socket);
+    this.using = false;
+    if (!mine || !mine.users.delete(this) || mine.users.size) return;
+    served.delete(this.socket);
+    await mine.hub.close();
+    mine.store.close();
+    this.releaseLock();
   }
 
   private takeLock(): boolean {

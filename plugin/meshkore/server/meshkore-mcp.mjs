@@ -1825,44 +1825,79 @@ var LocalHub = class {
     me.ws.send(JSON.stringify({ kind: "ack", to: Array.isArray(to) ? to.join(",") : to || "*", delivered }));
   }
 };
+var served = /* @__PURE__ */ new Map();
+var electing = /* @__PURE__ */ new Map();
 var DirectHub = class {
-  constructor(store) {
-    this.store = store;
+  socket;
+  lock;
+  using = false;
+  stopped = false;
+  constructor() {
     this.socket = socketPath("direct", "hub");
     this.lock = join6(subDir("direct"), "hub.lock");
   }
-  hub = null;
-  socket;
-  lock;
   get serving() {
-    return this.hub !== null;
+    return this.using;
   }
   async ensure() {
-    if (this.hub)
+    if (this.stopped)
+      return false;
+    const mine = served.get(this.socket);
+    if (mine) {
+      mine.users.add(this);
+      this.using = true;
       return true;
-    if (!this.takeLock())
+    }
+    const running = electing.get(this.socket);
+    if (running) {
+      await running;
+      return served.has(this.socket) ? this.ensure() : false;
+    }
+    const attempt = this.serve();
+    electing.set(this.socket, attempt);
+    try {
+      return await attempt;
+    } finally {
+      electing.delete(this.socket);
+    }
+  }
+  async serve() {
+    if (this.stopped || !this.takeLock())
       return false;
     if (platform2() !== "win32" && existsSync3(this.socket))
       rmSync(this.socket, { force: true });
-    const hub = new LocalHub((cluster2, token) => this.store.directClusterOk(cluster2, tokenHash(token)));
+    const store = new Store();
+    const hub = new LocalHub((cluster2, token) => store.directClusterOk(cluster2, tokenHash(token)));
     try {
       await hub.listen(this.socket);
     } catch (e) {
       log("warn", "could not serve the local direct hub", { err: e.message });
+      store.close();
       this.releaseLock();
       return false;
     }
-    this.hub = hub;
+    served.set(this.socket, { hub, store, users: new Set(this.stopped ? [] : [this]) });
+    if (this.stopped) {
+      served.delete(this.socket);
+      await hub.close();
+      store.close();
+      this.releaseLock();
+      return false;
+    }
+    this.using = true;
     log("info", "serving the local direct hub", { socket: this.socket });
     return true;
   }
   async stop() {
-    const hub = this.hub;
-    this.hub = null;
-    if (hub)
-      await hub.close();
-    if (hub)
-      this.releaseLock();
+    this.stopped = true;
+    const mine = served.get(this.socket);
+    this.using = false;
+    if (!mine || !mine.users.delete(this) || mine.users.size)
+      return;
+    served.delete(this.socket);
+    await mine.hub.close();
+    mine.store.close();
+    this.releaseLock();
   }
   takeLock() {
     for (let i = 0; i < 2; i++) {
@@ -2093,7 +2128,7 @@ var Runtime = class extends EventEmitter3 {
     return ms.length > 0 && ms.every((m) => transportOf(m.row.relay) === "direct");
   }
   directHub() {
-    this.hub ??= new DirectHub(this.store);
+    this.hub ??= new DirectHub();
     return this.hub;
   }
   // ───────────────────────── lifecycle ─────────────────────────
@@ -4546,6 +4581,8 @@ async function serveStdio(o = {}) {
       hook.install(ctl);
       r.waker = hook;
     }
+    if (channel)
+      ctl.on("/wait", () => ({ end: true, reason: "channel" }));
     try {
       await ctl.listen();
     } catch (e) {

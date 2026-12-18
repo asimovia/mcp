@@ -130,6 +130,8 @@ export async function serveStdio(o: ServeOptions = {}): Promise<void> {
       hook.install(ctl);
       r.waker = hook;
     }
+    // Channel mode wakes through the channel: the plugin's waiter hook has nothing to wait for and ends at once.
+    if (channel) ctl.on("/wait", () => ({ end: true, reason: "channel" }));
     try {
       await ctl.listen();
     } catch (e) {

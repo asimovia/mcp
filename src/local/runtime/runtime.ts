@@ -226,7 +226,7 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
   }
 
   private directHub(): DirectHub {
-    this.hub ??= new DirectHub(this.store);
+    this.hub ??= new DirectHub();
     return this.hub;
   }
 

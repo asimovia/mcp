@@ -9,7 +9,7 @@ import tls from "node:tls";
 import http from "node:http";
 import https from "node:https";
 import dns from "node:dns";
-import { FAST, isolate, sleep, until } from "./helpers.js";
+import { FAST, isolate, until } from "./helpers.js";
 const home = isolate();
 
 // ── the network is off: any attempt to leave the machine is recorded and fails ──
@@ -44,8 +44,10 @@ const { runLocalTool } = await import("../../src/local/mcp/server.js");
 
 type RT = InstanceType<typeof Runtime>;
 const live: RT[] = [];
+const children: { kill(sig?: NodeJS.Signals): boolean }[] = [];
 after(() => {
   for (const r of live) r.stop();
+  for (const c of children) c.kill("SIGKILL");
 });
 let n = 0;
 function rt(kind: string, transport: "direct" | undefined = "direct"): RT {
@@ -102,18 +104,26 @@ test("the hub socket is private: 0600 socket in a 0700 directory", async () => {
   assert.equal(statSync(join(hub.socket, "..")).mode & 0o777, 0o700);
 });
 
-test("failover: when the serving process stops, another serves and the links come back", async () => {
-  const a = rt("claude-code");
-  const { invite } = await a.createCluster("fo", "claude-fo");
+test("failover: when the serving process dies, another process serves and the links come back", async () => {
+  // Nothing of this process may serve: stop the earlier tests' runtimes (the hub closes with the last one).
+  for (const r of live.splice(0)) r.stop();
+  await new Promise((r) => setTimeout(r, 200));
+  // A separate process serves first (it creates the cluster), as another agent's MCP would.
+  const { spawn } = await import("node:child_process");
+  const child = spawn(process.execPath, ["--import", "tsx", join(import.meta.dirname, "fakes/direct-peer.ts"), join(home, "p", "child")], {
+    stdio: ["ignore", "pipe", "inherit"], env: process.env,
+  });
+  children.push(child);
+  let line = "";
+  child.stdout!.on("data", (d) => (line += d));
+  await until(() => line.includes("\n"), 15000, "child created the cluster");
+  const { invite } = JSON.parse(line.trim()) as { invite: string };
   const b = rt("codex");
   b.join(invite, "codex-fo");
-  await until(() => a.peersOf().some((p) => p.secure) && b.peersOf().some((p) => p.secure), 5000, "discovery");
-  const server = live.find((r) => (r as unknown as { hub: { serving: boolean } | null }).hub?.serving)!;
-  server.stop();
-  const rest = live.filter((r) => r !== server && r.members.size && [...r.members.values()].some((m) => m.cluster === parseInvite(invite).cluster));
-  const survivor = rest[0]!;
-  await until(() => live.some((r) => r !== server && (r as unknown as { hub: { serving: boolean } | null }).hub?.serving), 5000, "a new hub");
-  await until(() => [...survivor.members.values()].every((m) => m.link.state === "ready"), 5000, "re-dialed");
+  await until(() => b.peersOf().some((p) => p.agent === "claude-child" && p.secure), 5000, "discovery across processes");
+  assert.equal(live.some((r) => (r as unknown as { hub: { serving: boolean } | null }).hub?.serving && r === b), false, "the child serves, not us");
+  child.kill("SIGKILL"); // no clean exit: the lock is left behind with a dead pid
+  await until(() => (b as unknown as { hub: { serving: boolean } | null }).hub?.serving === true, 8000, "this process took over the hub");
+  await until(() => [...b.members.values()].every((m) => m.link.state === "ready"), 5000, "re-dialed");
   assert.deepEqual(outbound, []);
-  await sleep(10);
 });

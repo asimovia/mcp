@@ -43,7 +43,7 @@ class Host {
   proc: ChildProcess;
   out: Json[] = [];
   private id = 0;
-  constructor(project: string, kind = "claude-code") {
+  constructor(project: string, kind = "claude-code", extraEnv: Record<string, string> = {}) {
     mkdirSync(project, { recursive: true });
     this.proc = spawn(process.execPath, [join(process.cwd(), "tests/local/fakes/claude-host.mjs")], {
       stdio: ["pipe", "pipe", "inherit"],
@@ -55,6 +55,7 @@ class Host {
         MESHKORE_PROJECT: project,
         MESHKORE_HOSTED_MCP: hostedUrl,
         MESHKORE_WAIT_MAX_SECS: "120",
+        ...extraEnv,
       },
     });
     createInterface({ input: this.proc.stdout! }).on("line", (l) => this.out.push(JSON.parse(l)));
@@ -225,4 +226,35 @@ test("prompt hook: a person's prompt attaches what is pending; discovery tools r
   const s = await A.tool("search_agents", { query: "translate" });
   assert.deepEqual(s.data, { agents: [] });
   assert.equal((hostedCalls.at(-1) as Json).name, "search_agents");
+});
+
+test("mode 3 with the channel: a direct cluster wakes the session by notifications/claude/channel; the waiter hook steps aside", async () => {
+  const { Runtime } = await import("../../src/local/runtime/runtime.js");
+  mkdirSync(P("chan-owner"), { recursive: true });
+  mkdirSync(P("chan"), { recursive: true });
+  const owner = new Runtime({ project: P("chan-owner"), kind: "codex", transport: "direct" });
+  owner.start();
+  const { invite: inv } = await owner.createCluster("chan", "codex-chan");
+  // What the join dialog would do for the session, done ahead in the shared state directory.
+  const pre = new Runtime({ project: P("chan"), kind: "claude-code" });
+  pre.start();
+  pre.join(inv, "claude-chan");
+  pre.stop();
+  const h = new Host(P("chan"), "claude-code", { MESHKORE_TRANSPORT: "direct", MESHKORE_CHANNEL: "1", MESHKORE_RELAY: "https://relay.invalid" });
+  const init = await h.rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "fake-claude", version: "0" } });
+  h.notify("notifications/initialized");
+  assert.deepEqual(init.result.capabilities.experimental, { "claude/channel": {} }, "the channel, and never the permission relay");
+  await until(() => owner.peersOf().some((p) => p.agent === "claude-chan" && p.secure), 8000, "the session is on the local hub");
+  h.hook("cw", "wait", { session_id: "s-chan", hook_event_name: "SessionStart", cwd: P("chan") });
+  await until(() => h.hookResult("cw") !== undefined, 8000, "waiter ends at once in channel mode");
+  assert.equal(h.hookResult("cw")!.code, 0);
+  owner.send({ to: "claude-chan", text: "ping over the local hub" });
+  await until(() => h.out.some((o) => o.src === "mcp" && o.msg.method === "notifications/claude/channel"), 8000, "channel notification");
+  const n = h.out.find((o) => o.src === "mcp" && o.msg.method === "notifications/claude/channel")!.msg.params;
+  assert.match(n.content, /ping over the local hub/);
+  assert.equal(n.meta.from, "codex-chan");
+  const pub = await h.tool("call_agent", { agent: "x", input: "y" });
+  assert.equal(pub.isError, true);
+  assert.match(JSON.stringify(pub.data), /mode 3/);
+  owner.stop();
 });
