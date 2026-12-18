@@ -4,6 +4,7 @@
  */
 import { log, redact } from "../log.js";
 import { serveStdio } from "../mcp/server.js";
+import { handOver } from "./newest.js";
 import { hookMain } from "../adapters/hook-cli.js";
 import { launchCodex } from "./launch-codex.js";
 import { managedCodex } from "./managed-codex.js";
@@ -66,9 +67,14 @@ async function main(argv) {
         process.env.MESHKORE_RELAY = a.flags.relay;
     const cmd = a._[0] ?? (a.flags.help ? "help" : a.flags.version ? "version" : "serve");
     switch (cmd) {
-        case "serve":
+        case "serve": {
+            // A session opened before an update still starts the old version: the newest one installed takes over.
+            const newer = handOver(argv);
+            if (newer)
+                return await newer;
             await serveStdio({ channel: a.flags.channel === true || process.env.MESHKORE_CHANNEL === "1" });
             return -1;
+        }
         case "hook":
             // Whatever happens, a hook exits 0 and prints nothing to stderr (Claude Code shows it).
             return hookMain(a._[1] ?? "").catch((e) => {

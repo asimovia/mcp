@@ -13,6 +13,7 @@ import { createInterface } from "node:readline";
 import { log, setQuiet, redact } from "../log.js";
 import { MCPError } from "../../errors.js";
 import { SERVER_VERSION } from "../../config.js";
+import { staleNotice } from "../cli/newest.js";
 import { Runtime, RuntimeError, controlSocketFor, ancestors, type WakeBatch, type Waker } from "../runtime/runtime.js";
 import { ControlServer, call } from "../runtime/control.js";
 import { HookWaker } from "../adapters/claude-hook.js";
@@ -78,6 +79,8 @@ export async function runLocalTool(rt: Runtime, name: string, args: Json): Promi
   if (updates) content.push({ type: "text", text: updates });
   const unnamed = tool && !isError ? nameReminder(rt) : "";
   if (unnamed) content.push({ type: "text", text: unnamed });
+  const stale = tool ? staleNotice() : "";
+  if (stale) content.push({ type: "text", text: stale });
   return isError ? { content, isError } : { content };
 }
 
