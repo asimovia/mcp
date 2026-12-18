@@ -29,12 +29,16 @@ const num = (v: unknown): number | undefined => (typeof v === "number" && Number
 const cluster: LocalTool = {
   name: "cluster",
   description:
-    "Private clusters. List, status or members. reconnect: take the cluster back after its link shows `replaced` (another process used this identity) — only when the person asks. Create, join and leave open a local confirmation dialog (macOS, Windows, Linux with zenity or kdialog). Never paste or request an invite in chat.",
+    "Private clusters (teams). List, status or members. reconnect: take the cluster back after its link shows `replaced` (another process used this identity) — only when the person asks. " +
+    "On this computer (transport direct or local) a team is open to the same user by its name: create with a name joins it if it exists, and join with just `name` enters it — no dialog, nothing to copy. " +
+    "A cloud team (the default transport) and a protected local team need the invite, entered in a local dialog (join without `name`). Never paste or request an invite in chat.",
   inputSchema: {
     type: "object",
     properties: {
       action: { type: "string", enum: ["create", "join", "leave", "list", "status", "members", "reconnect"] },
-      name: { type: "string", description: "create: cluster name" },
+      name: { type: "string", description: "create: team name. join: the name of an open team on this computer (omit it to enter an invite in the dialog)" },
+      protected: { type: "boolean", description: "create, local modes: require the invite to join (default: open to this computer's user by name). Cloud teams always require it" },
+      open: { type: "boolean", description: "create: open by name (the default on this computer); refused for a cloud team" },
       agent_name: { type: "string", description: "create/join: this session's handle (default: client-project)" },
       cluster: { type: "string", description: "cluster id or name, when several are joined" },
       transport: {
@@ -52,6 +56,14 @@ const cluster: LocalTool = {
         const t = str(a.transport);
         if (t !== undefined && t !== "relay" && t !== "local" && t !== "direct") throw new RuntimeError("BAD_TRANSPORT", "transport is relay, local or direct");
         const transport = t === "local" ? "daemon" : t === "direct" ? "direct" : t === "relay" ? "relay" : undefined;
+        const local = transport === "daemon" || transport === "direct";
+        if (!local && a.open === true)
+          throw new RuntimeError("CLOUD_NEEDS_INVITE", "A cloud team cannot be open: anyone could join it by its name. It always uses the invite. Open teams exist only on this computer: --direct or --local.");
+        if (a.open === true && a.protected === true) throw new RuntimeError("BAD_ARGS", "A team is either open or protected");
+        if (local && a.protected !== true) {
+          const r = await rt.openTeam(str(a.name) ?? "team", str(a.agent_name), transport, true);
+          return { ...r, protection: "open (this computer's user joins by name)", link: await rt.connectionState(r.cluster) };
+        }
         await confirmLocal(
           transport === "direct" ? "Create a private cluster on this computer only (no network)?"
           : transport === "daemon" ? "Create a private cluster on this computer's MeshKore daemon?"
@@ -63,6 +75,12 @@ const cluster: LocalTool = {
       }
       case "join": {
         if (a.invite !== undefined) throw new RuntimeError("SECRET", "Enter the invite only in the local dialog");
+        const byName = str(a.name);
+        if (byName) {
+          const t = str(a.transport);
+          const r = await rt.joinOpenTeam(byName, str(a.agent_name), t === "local" ? "daemon" : t === "direct" ? "direct" : undefined);
+          return { ...r, link: await rt.connectionState(r.cluster) };
+        }
         const r = rt.join(await localInvite(), str(a.agent_name), { relay: str(a.relay) });
         return { ...r, link: await rt.connectionState(r.cluster) };
       }

@@ -33,6 +33,7 @@ import {
 import { formatInvite, newClusterSecret, parseInvite, type Transport } from "../protocol/invite.js";
 import { ClusterLink, type Frame, type LinkTiming } from "../net/link.js";
 import { createCluster, daemonBase, relayBase } from "../net/relay-api.js";
+import { findOpenTeam, forgetOpenTeam, rememberOpenTeam, teamKey, withTeamsLock, type LocalMode } from "./open-teams.js";
 import { DirectHub, newDirectCluster, tokenHash } from "../net/hub.js";
 import { deleteSecret, getSecret, putSecret, secretAccount, type MembershipSecret } from "../store/secrets.js";
 import { Store, type InboxRow, type MembershipRow, type OutboxRow } from "../store/db.js";
@@ -477,15 +478,74 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
     return { cluster: m.cluster, agent: m.agent, transport, invite: formatInvite({ cluster: created.cluster_id, token: created.token, secret, transport }) };
   }
 
+  /**
+   * An open team of this computer (AC-48): join `name` in `mode` if this user has one, else
+   * (create) make it and record its invite in the user's private store. The same call from two
+   * clients lands both in one team. No dialog: nothing secret is shown or returned.
+   */
+  async openTeam(
+    name: string,
+    agentName: string | undefined,
+    mode: LocalMode,
+    create: boolean,
+  ): Promise<{ cluster: string; agent: string; transport: Transport; team: string; joined_existing: boolean }> {
+    let key: string;
+    try {
+      key = teamKey(name);
+    } catch (e) {
+      throw new RuntimeError("BAD_NAME", (e as Error).message);
+    }
+    return withTeamsLock(async () => {
+      const invite = findOpenTeam(mode, key);
+      if (invite) {
+        const cluster = parseInvite(invite).cluster;
+        const mine = this.members.get(cluster);
+        if (mine) return { cluster, agent: mine.agent, transport: mode, team: key, joined_existing: true };
+        const r = this.join(invite, agentName, { name: key });
+        try {
+          await this.connectionState(r.cluster);
+          return { ...r, team: key, joined_existing: true };
+        } catch (e) {
+          // The recorded team is gone (its meeting point no longer knows it): forget it.
+          if (!(e instanceof RuntimeError) || e.code !== "REFUSED") throw e;
+          forgetOpenTeam(mode, key);
+          if (!create) throw new RuntimeError("NO_OPEN_TEAM", `The open team "${key}" no longer exists on this computer. Create it again with the same name.`);
+        }
+      } else if (!create) {
+        throw new RuntimeError(
+          "NO_OPEN_TEAM",
+          `No open team named "${key}" ${mode === "direct" ? "in direct mode" : "on this computer's daemon"}. Create it (the same command joins it from the other client), or join a protected or cloud team with its invite.`,
+        );
+      }
+      const made = await this.createCluster(name, agentName, { transport: mode });
+      rememberOpenTeam(mode, key, made.invite);
+      return { cluster: made.cluster, agent: made.agent, transport: mode, team: key, joined_existing: false };
+    });
+  }
+
+  /** Join an open team of this computer by name, in whichever local mode this user has it. */
+  async joinOpenTeam(name: string, agentName?: string, mode?: LocalMode): Promise<{ cluster: string; agent: string; transport: Transport; team: string; joined_existing: boolean }> {
+    if (mode) return this.openTeam(name, agentName, mode, false);
+    let key: string;
+    try {
+      key = teamKey(name);
+    } catch (e) {
+      throw new RuntimeError("BAD_NAME", (e as Error).message);
+    }
+    const found = (["direct", "daemon"] as const).filter((m) => findOpenTeam(m, key));
+    if (found.length > 1) throw new RuntimeError("AMBIGUOUS_TEAM", `This computer has an open team "${key}" in direct mode and one on the daemon: say which (--direct or --local).`);
+    return this.openTeam(name, agentName, found[0] ?? "direct", false);
+  }
+
   /** Join with an invite; its transport marker says where the cluster lives. `relay` overrides the relay address (mode 1 only). */
-  join(invite: string, agentName?: string, o: { relay?: string } = {}): { cluster: string; agent: string; transport: Transport } {
+  join(invite: string, agentName?: string, o: { relay?: string; name?: string } = {}): { cluster: string; agent: string; transport: Transport } {
     const i = parseInvite(invite);
     let relay = o.relay ? relayBase(o.relay) : this.relay === DIRECT ? relayBase() : this.relay;
     if (i.transport === "direct") {
       this.store.putDirectCluster(i.cluster, tokenHash(i.token));
       relay = DIRECT;
     } else if (i.transport === "daemon") relay = DAEMON;
-    const m = this.admit(i.cluster, i.token, i.secret, agentName, null, undefined, relay);
+    const m = this.admit(i.cluster, i.token, i.secret, agentName, o.name ?? null, undefined, relay);
     return { cluster: m.cluster, agent: m.agent, transport: i.transport };
   }
 

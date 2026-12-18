@@ -59,7 +59,11 @@ function putFile(account: string, value: string): void {
 
 export function putSecret(account: string, s: MembershipSecret): Backend {
   registerSecret(s.token, s.secret, s.ed, s.x);
-  const value = JSON.stringify(s);
+  return putValue(account, JSON.stringify(s));
+}
+
+/** Any private value of this user, by account: the keychain when there is one, else a 0600 file. */
+export function putValue(account: string, value: string): Backend {
   const b = backend();
   if (b === "keychain") {
     const r = spawnSync("/usr/bin/security", ["-i"], {
@@ -78,7 +82,7 @@ export function putSecret(account: string, s: MembershipSecret): Backend {
   return "file";
 }
 
-export function getSecret(account: string): MembershipSecret | null {
+export function getValue(account: string): string | null {
   let raw: string | null = null;
   const b = backend();
   if (b === "keychain") {
@@ -93,6 +97,11 @@ export function getSecret(account: string): MembershipSecret | null {
     checkFile(f);
     if (existsSync(f)) raw = readFileSync(f, "utf8");
   }
+  return raw || null;
+}
+
+export function getSecret(account: string): MembershipSecret | null {
+  const raw = getValue(account);
   if (!raw) return null;
   try {
     const s = JSON.parse(raw) as MembershipSecret;

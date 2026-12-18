@@ -2,6 +2,8 @@
 description: MeshKore collaboration commands
 ---
 Explain the commands `/meshkore:create`, `/meshkore:join`, `/meshkore:status` and `/meshkore:leave`.
-Setup uses local confirmation dialogs (macOS, Windows, Linux with zenity or kdialog). Never ask for an invite in chat.
-Three modes: `/meshkore:create` (cloud relay, end-to-end encrypted), `/meshkore:create --local` (this computer's
-MeshKore daemon), `/meshkore:create --direct` (this computer only, no network). Joining reads the mode from the invite.
+On this computer: `/meshkore:create <team> --direct` (no network) or `--local` (this computer's MeshKore
+daemon) in one client, and the same command (or `/meshkore:join <team>`) in the other: the team is open to
+this computer's user by name, no dialog. Add `--protected` to require the invite.
+Through the cloud: `/meshkore:create <team>` shows an invite in a local dialog; the other client runs
+`/meshkore:join` and enters it in its dialog. A cloud team is never open by name. Never ask for an invite in chat.

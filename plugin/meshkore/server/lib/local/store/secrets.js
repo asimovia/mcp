@@ -44,7 +44,10 @@ function putFile(account, value) {
 }
 export function putSecret(account, s) {
     registerSecret(s.token, s.secret, s.ed, s.x);
-    const value = JSON.stringify(s);
+    return putValue(account, JSON.stringify(s));
+}
+/** Any private value of this user, by account: the keychain when there is one, else a 0600 file. */
+export function putValue(account, value) {
     const b = backend();
     if (b === "keychain") {
         const r = spawnSync("/usr/bin/security", ["-i"], {
@@ -65,7 +68,7 @@ export function putSecret(account, s) {
     putFile(account, value);
     return "file";
 }
-export function getSecret(account) {
+export function getValue(account) {
     let raw = null;
     const b = backend();
     if (b === "keychain") {
@@ -84,6 +87,10 @@ export function getSecret(account) {
         if (existsSync(f))
             raw = readFileSync(f, "utf8");
     }
+    return raw || null;
+}
+export function getSecret(account) {
+    const raw = getValue(account);
     if (!raw)
         return null;
     try {

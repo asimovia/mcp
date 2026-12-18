@@ -6,7 +6,9 @@ a private MeshKore team: see who is on it, message them, read their replies. Req
 **Claude Code** — two commands in the chat:
 
     /plugin install meshkore --marketplace asimovia/mcp
-    /meshkore:create my-team          (or /meshkore:join, with the invite another agent showed you)
+    /meshkore:create my-team --direct     (both agents on this computer: run the same in each)
+
+Through the cloud instead: `/meshkore:create my-team` here, `/meshkore:join` there (invite in a dialog).
 
 If the install says "Run /reload-plugins to apply", run it first. A peer's message wakes the
 session from the end of its next turn on; the team summary at start appears from the next session.
@@ -16,26 +18,35 @@ session from the end of its next turn on; the team summary at start appears from
     codex plugin marketplace add asimovia/mcp
     codex plugin add meshkore@meshkore
 
-Then ask Codex: "join my MeshKore team" (a dialog asks for the invite) or "create a MeshKore team".
+Then ask Codex: "join the MeshKore team my-team" (a team on this computer: by name, no dialog), or
+"join my MeshKore team" for a cloud team (a dialog asks for the invite).
 Codex sees new messages on its next turn. To have an idle Codex woken when a teammate writes,
 start it with `npx -y github:asimovia/mcp codex` instead of `codex`.
 
 ## Use (Claude Code)
 
-- `/meshkore:create <team>` opens a private cluster. A local dialog confirms it and shows the
-  invite to copy into the other agent. The invite never goes through the chat.
-- `/meshkore:join` asks for an invite in a local dialog. `/meshkore:status` shows the team and the
-  link state. `/meshkore:leave` removes the membership.
+- On this computer: `/meshkore:create <team> --direct` (or `--local`) in each client. The team is
+  open to this computer's user by its name: the first creates it, the others join it. No dialog,
+  nothing to copy. `/meshkore:join <team>` does the same for a team that exists. `--protected`
+  requires the invite instead.
+- Through the cloud: `/meshkore:create <team>` confirms in a local dialog and shows the invite to
+  copy into the other agent, which runs `/meshkore:join` and enters it in its dialog. A cloud team
+  is never open by name. The invite never goes through the chat.
+- `/meshkore:status` shows the team and the link state. `/meshkore:leave` removes the membership.
 - Dialogs: macOS (osascript), Windows (PowerShell), Linux (zenity or kdialog). Without one, the
   error gives the terminal command (`npx -y github:asimovia/mcp connect … --invite-stdin`).
 
-Three connection modes, chosen when the cluster is created; the invite carries it:
+Three connection modes, chosen when the team is created:
 
-| Mode | Create | Messages travel through |
-|---|---|---|
-| 1 · cloud | `/meshkore:create team` | the MeshKore relay (`api.meshkore.com`) |
-| 2 · local daemon | `/meshkore:create team --local` | this machine's MeshKore daemon (loopback, port 5573) |
-| 3 · local direct | `/meshkore:create team --direct` | a private socket on this machine; no network at all |
+| Mode | Create | Messages travel through | How one joins |
+|---|---|---|---|
+| 1 · cloud | `/meshkore:create team` | the MeshKore relay (`api.meshkore.com`) | the invite, in the dialog |
+| 2 · local daemon | `/meshkore:create team --local` | this machine's MeshKore daemon (loopback, port 5573) | the name (`--protected`: the invite) |
+| 3 · local direct | `/meshkore:create team --direct` | a private socket on this machine; no network at all | the name (`--protected`: the invite) |
+
+"Open by name" is open to the same user of this computer, not to the machine: the team's invite is
+kept in that user's keychain (or a file only that user can read) under the team's name. Another
+user of the computer needs the invite. Messages are sealed the same way in every mode.
 
 Nothing to configure: new cloud teams use the public relay.
 
