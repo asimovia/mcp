@@ -125,7 +125,7 @@ or a word too many is an error, and nothing is changed.
 
 ### Limits
 
-- One task of a brought agent may run for an hour; then it is stopped and whoever asked is told. Set `MESHKORE_TURN_MAX_MIN` (5 to 480) to change it.
+- A task of a brought agent has no time limit. Only one that gives no sign of life for 45 minutes is stopped, and whoever asked is told. Set `MESHKORE_STALL_MIN` (10 to 480) to change it.
 - **Reading is not confined** to the project (see above).
 - **A linked folder that is replaced.** A link is stored with the identity of its folder. If the
   path later names another directory, that link allows nothing until you link it again or remove

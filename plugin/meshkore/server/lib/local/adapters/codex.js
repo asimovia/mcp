@@ -270,6 +270,8 @@ export class CodexWaker {
     effective = {};
     /** When the running turn started, for a watchdog. */
     turnSince = 0;
+    /** When the app-server last said anything: a task that is working keeps saying things. */
+    lastEvent = 0;
     get sessionKind() {
         return this.o.managed ? "codex-managed" : "codex";
     }
@@ -284,7 +286,10 @@ export class CodexWaker {
         this.rt = rt;
         this.client = client;
         this.o = o;
-        client.on("notification", (method, params) => this.onNotification(method, params));
+        client.on("notification", (method, params) => {
+            this.lastEvent = Date.now();
+            this.onNotification(method, params);
+        });
         client.on("request", (method, id) => {
             if (this.o.managed) {
                 // Nobody is at an interface: the request is declined at once, so the turn goes on without it. Nothing is ever approved.

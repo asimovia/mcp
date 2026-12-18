@@ -75,7 +75,7 @@ export function setBringCommand(c) {
 const self = () => command ?? [process.execPath, process.argv[1]];
 /** The variables a managed process is started with. Everything else of this process's environment stays here. */
 const PASSED = [
-    "MESHKORE_TURN_MAX_MIN",
+    "MESHKORE_STALL_MIN",
     "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR", "TEMP", "TMP",
     "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
     "SystemRoot", "SystemDrive", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "PATHEXT", "ComSpec",
