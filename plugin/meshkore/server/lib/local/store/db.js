@@ -7,8 +7,35 @@
  */
 import { DatabaseSync } from "node:sqlite";
 import { chmodSync } from "node:fs";
+import { log } from "../log.js";
 import { join } from "node:path";
 import { checkFile, stateDir } from "../paths.js";
+/** Bumped whenever SCHEMA changes: a store already at this version skips the migration. */
+const SCHEMA_VERSION = 1;
+/** How long one statement waits for another process's lock before SQLITE_BUSY. */
+const BUSY_MS = 15_000;
+const busy = (e) => /database is locked|SQLITE_BUSY|database table is locked/i.test(e?.message ?? "");
+const sleepSync = (ms) => {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+};
+/**
+ * Run `fn`, retrying while another process holds the lock past the busy timeout
+ * (a migration, a checkpoint). Startup paths (MCP server, hooks, launcher) all
+ * open the store at once; none of them may fail for contention.
+ */
+export function withBusyRetry(what, fn, attempts = 8) {
+    for (let i = 1;; i++) {
+        try {
+            return fn();
+        }
+        catch (e) {
+            if (!busy(e) || i >= attempts)
+                throw e;
+            log("info", "store busy; retrying", { what, attempt: i });
+            sleepSync(50 * 2 ** Math.min(i, 6) * (0.5 + Math.random()));
+        }
+    }
+}
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS memberships(
   cluster TEXT NOT NULL, agent TEXT NOT NULL, base_agent TEXT NOT NULL, project TEXT NOT NULL,
@@ -81,9 +108,25 @@ export class Store {
         if (path !== ":memory:")
             for (const suffix of ["", "-wal", "-shm", "-journal"])
                 checkFile(path + suffix);
-        this.db = new DatabaseSync(path);
-        this.db.exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA synchronous=NORMAL;");
-        this.db.exec(SCHEMA);
+        // The busy timeout comes first (the constructor's option): every later statement,
+        // including the switch to WAL, then waits for another process instead of failing.
+        this.db = withBusyRetry("open", () => new DatabaseSync(path, { timeout: BUSY_MS }));
+        try {
+            withBusyRetry("pragmas", () => {
+                this.db.exec(`PRAGMA busy_timeout=${BUSY_MS}`);
+                // WAL is persistent in the file: only the first opener switches it.
+                if (path !== ":memory:" && this.db.prepare("PRAGMA journal_mode").get().journal_mode !== "wal")
+                    this.db.exec("PRAGMA journal_mode=WAL");
+                this.db.exec("PRAGMA synchronous=NORMAL");
+            });
+            // One process migrates, under the database's own write lock (BEGIN IMMEDIATE);
+            // the others wait for it, then see the version and skip.
+            withBusyRetry("migrate", () => this.migrate());
+        }
+        catch (e) {
+            this.close();
+            throw e;
+        }
         if (path !== ":memory:") {
             try {
                 chmodSync(path, 0o600);
@@ -91,6 +134,27 @@ export class Store {
             catch {
                 /* Windows */
             }
+        }
+    }
+    migrate() {
+        if (this.db.prepare("PRAGMA user_version").get().user_version >= SCHEMA_VERSION)
+            return;
+        this.db.exec("BEGIN IMMEDIATE");
+        try {
+            if (this.db.prepare("PRAGMA user_version").get().user_version < SCHEMA_VERSION) {
+                this.db.exec(SCHEMA);
+                this.db.exec(`PRAGMA user_version=${SCHEMA_VERSION}`);
+            }
+            this.db.exec("COMMIT");
+        }
+        catch (e) {
+            try {
+                this.db.exec("ROLLBACK");
+            }
+            catch {
+                /* nothing open */
+            }
+            throw e;
         }
     }
     close() {

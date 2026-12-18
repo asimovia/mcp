@@ -2,7 +2,7 @@
  * `meshkore-mcp` — the local stdio mode of the MeshKore MCP server and its
  * companions. With no command it is the MCP server a client starts.
  */
-import { redact } from "../log.js";
+import { log, redact } from "../log.js";
 import { serveStdio } from "../mcp/server.js";
 import { hookMain } from "../adapters/hook-cli.js";
 import { launchCodex } from "./launch-codex.js";
@@ -57,7 +57,11 @@ async function main(argv) {
             await serveStdio({ channel: a.flags.channel === true || process.env.MESHKORE_CHANNEL === "1" });
             return -1;
         case "hook":
-            return hookMain(a._[1] ?? "");
+            // Whatever happens, a hook exits 0 and prints nothing to stderr (Claude Code shows it).
+            return hookMain(a._[1] ?? "").catch((e) => {
+                log("warn", "hook failed", { err: e.message });
+                return 0;
+            });
         case "codex":
             return launchCodex(a);
         case "connect":

@@ -43,7 +43,16 @@ export async function hookMain(sub) {
     setQuiet(true);
     const input = readInput();
     const session = input.session_id ?? "";
-    const store = new Store();
+    // A hook never fails visibly: contention or a broken state directory is logged, and
+    // the hook steps aside (the session works without it; the next hook tries again).
+    let store;
+    try {
+        store = new Store();
+    }
+    catch (e) {
+        log("warn", "hook could not open the local store; skipped", { sub, err: e.message });
+        return 0;
+    }
     try {
         if (sub === "context") {
             const r = await locate(store, input, 8000);
