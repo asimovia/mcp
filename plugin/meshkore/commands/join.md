@@ -1,6 +1,6 @@
 ---
-description: MeshKore — join <mk1… invite>
-argument-hint: <mk1… invite>
-allowed-tools: mcp__plugin_meshkore_meshkore__cluster, mcp__plugin_meshkore_meshkore__status, mcp__plugin_meshkore_meshkore__inbox
+description: MeshKore — join
+allowed-tools: mcp__plugin_meshkore_meshkore__cluster
 ---
-Run the MeshKore `join` step: call the MeshKore `cluster` tool with `action: "join"` and `invite` set to `$ARGUMENTS`. Then list the peers online with their client and state.
+Call the MeshKore `cluster` tool with `action` set to `join`. Do not accept an invite as a command argument. The operator enters it in the local dialog.
+Never request, repeat or pass a secret through chat. Report the actual result and link state.

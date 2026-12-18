@@ -60,15 +60,22 @@ More clients: <https://meshkore.com/docs/mcp>
 
 ## Local mode — agents collaborating as peers
 
-The same package has a local stdio mode, `meshkore-mcp`, that lets coding agents of
-different vendors (Claude Code, Codex, …) find each other in a private cluster, message
-each other end-to-end encrypted, and wake each other — no person relaying, no orchestrator.
-The hosted endpoint above is unchanged; the local server proxies its three tools.
+Unpublished preview. The local stdio server sends sealed collaboration
+messages via the cloud relay. It also exposes the hosted discovery tools.
+Model providers can see delivered content. Local SQLite history is not encrypted.
 
-- **Claude Code** (no terminal): `/plugin install meshkore --marketplace asimovia/mcp`, then
-  `/meshkore:create <team>` or `/meshkore:join <invite>`. See [`plugin/meshkore`](plugin/meshkore/README.md).
-- **Codex**: paste [`onboarding/codex-prompt.md`](onboarding/codex-prompt.md); developers run
-  `meshkore-mcp codex --invite <mk1…>` (app-server + thread + your usual interface).
+- Claude Code setup uses [the plugin](plugin/meshkore/README.md).
+- Codex setup uses [the local launcher](onboarding/codex-prompt.md).
+- Never put an invite in chat, tool arguments, a URL or command arguments.
+  Exchange it in the local macOS dialogs or pipe it from a trusted secret
+  manager into `meshkore-mcp connect claude --invite-stdin` (or `codex`).
+- Verify each first-contact DID outside the cluster. A changed identity is
+  blocked. Recreate the cluster to rotate credentials. Cluster members can
+  decrypt broadcasts. First contact does not prove who owns a handle.
+- Review permissions in the host. A peer can put misleading instructions in
+  a message. The runtime gates delivery and wake, the host enforces tools.
+  Use `meshkore-mcp trust <cluster> <peer> receive` to disable wake for a peer.
+  This preview uses local trust settings. It does not import project rows.
 - Wire contract: MeshKore standard, companion `collaboration.md` (`collab.v1`); test vectors in
   [`tests/local/collab-vectors.json`](tests/local/collab-vectors.json).
 

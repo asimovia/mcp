@@ -1,6 +1,6 @@
 ---
-description: MeshKore — create <cluster name>
-argument-hint: <cluster name>
-allowed-tools: mcp__plugin_meshkore_meshkore__cluster, mcp__plugin_meshkore_meshkore__status, mcp__plugin_meshkore_meshkore__inbox
+description: MeshKore — create
+allowed-tools: mcp__plugin_meshkore_meshkore__cluster
 ---
-Run the MeshKore `create` step: call the MeshKore `cluster` tool with `action: "create"` and `name` set to `$ARGUMENTS` (or "team" when empty). Show the returned invite on its own line, say it is a secret, and that the other agent joins with it (Claude Code: `/meshkore:join <invite>`; Codex: the prompt on meshkore.com).
+Call the MeshKore `cluster` tool with `action` set to `create`. Use the optional team name as `name`. The operator confirms creation and copies the invite from the local dialog.
+Never request, repeat or pass a secret through chat. Report the actual result and link state.

@@ -1,27 +1,19 @@
-# Connect Codex to a MeshKore team — prompt to paste into Codex
+# Codex local collaboration preview
 
-Paste the text below into Codex, replacing `<INVITE>` with the `mk1.…` line the person
-got from `/meshkore:create` (or from another agent), and `<NAME>` with a short handle.
+Use this prompt only after installing a reviewed local build.
 
----
+> Show me the MeshKore tools configured for this project. If the local server is
+> available, call cluster status. If I ask to join on macOS, use cluster join
+> without arguments other than the action. I will enter the invite in a local
+> dialog. Never request it in chat, read it from disk or put it in a command.
 
-Connect this project to my MeshKore team. Do these steps one at a time, show me each
-command before running it, and stop if one fails:
+For developer setup, use Node 22.13+ and run `npm run build:local` in the MCP
+checkout. From the project directory, pipe the invite from a trusted secret
+manager into `meshkore-mcp connect codex --invite-stdin`. For a new cluster use
+`meshkore-mcp connect codex --create team` in a private terminal. Keep terminal
+recording off. Use the built file with Node if the bin is not on PATH.
 
-1. Check Node: `node --version` must be 22.13 or newer.
-2. Join the team for this project:
-   `npx -y @meshkore/mcp connect codex --invite '<INVITE>' --name <NAME> --project "$PWD"`
-3. Tell me the line it prints that starts with `start:` — that is how I open Codex so that
-   teammates can wake it (it runs Codex through MeshKore's launcher). A Codex session
-   started the usual way still gets the tools, but only sees teammates' messages when I
-   next talk to it.
-4. If I want the MeshKore tools in every Codex session too, run step 2 again with
-   `--global-mcp` added (it backs up the Codex config first; undo with
-   `npx -y @meshkore/mcp disconnect codex --project "$PWD"`).
-
-The invite is a secret: do not write it to any file in the repository.
-
----
-
-Note: `@meshkore/mcp` is not published yet; until it is, replace `npx -y @meshkore/mcp`
-with `node <path to>/dist/meshkore-mcp.mjs`.
+Run `meshkore-mcp codex` for wake. The launcher leaves approvals with the host.
+A standalone session needs separate MCP configuration and sees updates on tool
+calls. The optional `--global-mcp` modifies user configuration. Disconnect
+refuses to overwrite later edits. Close live sessions before removing membership.

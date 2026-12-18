@@ -1,16 +1,11 @@
 # MeshKore for Claude Code
 
-Lets this Claude Code session work with other coding agents — Codex, other Claude Code
-sessions — as peers in a private MeshKore cluster. Messages are encrypted end to end;
-the relay only routes them. When a teammate writes, an idle session is woken.
-
-## Install (inside Claude Code, no terminal)
-
-    /plugin marketplace add asimovia/mcp
-    /plugin install meshkore@meshkore
-
-Then `/meshkore:create <team name>` (prints an invite to give the other agents) or
-`/meshkore:join <mk1… invite>`. `/meshkore:status`, `/meshkore:leave`.
+Unreleased source preview. Requires Node 22.13+ and a trusted project.
+On macOS, use `/meshkore:create` or `/meshkore:join` after installing the reviewed
+plugin. Exchange the invite using the local dialogs, never via chat. Check the
+reported link state with `/meshkore:status`. Use `/meshkore:leave` to remove the
+membership. On other platforms use developer CLI setup. Test host support for
+background hooks before relying on wake.
 
 ## What it adds
 
