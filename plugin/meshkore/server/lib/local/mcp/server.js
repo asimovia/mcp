@@ -7,6 +7,7 @@
  * Codex adapter), it proxies tool calls to it instead of opening a second
  * connection for the same identity.
  */
+import { RelayRefused } from "../net/relay-api.js";
 import { createInterface } from "node:readline";
 import { log, setQuiet, redact } from "../log.js";
 import { MCPError } from "../../errors.js";
@@ -46,7 +47,7 @@ export async function runLocalTool(rt, name, args) {
     }
     catch (e) {
         isError = true;
-        const err = e instanceof RuntimeError || e instanceof MCPError ? { code: e.code, message: e.message } : { code: "INTERNAL", message: e.message };
+        const err = e instanceof RuntimeError || e instanceof MCPError || e instanceof RelayRefused ? { code: e.code, message: e.message } : { code: "INTERNAL", message: e.message };
         content = [{ type: "text", text: JSON.stringify({ error: { ...err, message: redact(err.message) } }) }];
     }
     const updates = updatesBlock(rt);

@@ -3,6 +3,74 @@ import { pluginOption } from "../paths.js";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { checkFile, stateDir } from "../paths.js";
+import { SERVER_VERSION } from "../../config.js";
+import { redact } from "../log.js";
+/** Sent on every HTTP request and WebSocket upgrade to MeshKore servers. Nothing about the machine or the person. */
+export const USER_AGENT = `meshkore-mcp/${SERVER_VERSION}`;
+/** The relay said no. `code` is RELAY_RATE_LIMITED (429) or RELAY_REFUSED (anything else); the message is for the person. */
+export class RelayRefused extends Error {
+    code;
+    status;
+    retryAfterSec;
+    constructor(code, message, status, retryAfterSec) {
+        super(message);
+        this.code = code;
+        this.status = status;
+        this.retryAfterSec = retryAfterSec;
+    }
+}
+/** Seconds to wait, from the `retry-after` header (seconds or an HTTP date) or the body's `retry_after` (s) / `retry_ms`. */
+export function retryAfterSeconds(header, body) {
+    const h = header?.trim();
+    if (h) {
+        if (/^\d+$/.test(h))
+            return Number(h);
+        const t = Date.parse(h);
+        if (!Number.isNaN(t))
+            return Math.max(0, Math.round((t - Date.now()) / 1000));
+    }
+    try {
+        const j = JSON.parse(body);
+        if (typeof j.retry_after === "number" && j.retry_after >= 0)
+            return Math.round(j.retry_after);
+        if (typeof j.retry_ms === "number" && j.retry_ms >= 0)
+            return Math.ceil(j.retry_ms / 1000);
+    }
+    catch {
+        /* not JSON */
+    }
+    return null;
+}
+function inAbout(sec) {
+    if (sec < 90)
+        return `about ${Math.max(1, sec)} seconds`;
+    if (sec < 90 * 60)
+        return `about ${Math.ceil(sec / 60)} min`;
+    return `about ${Math.round(sec / 360) / 10} hours`;
+}
+/**
+ * A refusal in plain words. `what`: "create the team", "join the team"...; `localHint`: say that the
+ * local modes need no relay (only where the person chooses the mode, i.e. when creating).
+ */
+export function relayRefusal(what, status, body, retryAfter, localHint = false) {
+    const sec = retryAfterSeconds(retryAfter, body);
+    let reason = "";
+    try {
+        const j = JSON.parse(body);
+        reason = String(j.reason ?? j.error ?? "");
+    }
+    catch {
+        reason = "";
+    }
+    reason = redact(reason.replace(/[\r\n]+/g, " ").slice(0, 160));
+    if (status === 429) {
+        const why = /traffic|address/i.test(reason) || !reason ? "is refusing requests from this address because of excessive traffic" : `is limiting requests (${reason})`;
+        return new RelayRefused("RELAY_RATE_LIMITED", `Could not ${what}: the MeshKore relay ${why} (HTTP 429). ` +
+            (sec !== null ? `Try again in ${inAbout(sec)}.` : "Try again later.") +
+            (localHint ? " Meanwhile you can create the team in a local mode, which needs no relay: --local (this computer's MeshKore daemon) or --direct (this computer only)." : ""), status, sec);
+    }
+    return new RelayRefused("RELAY_REFUSED", `Could not ${what}: the MeshKore relay answered HTTP ${status}${reason ? ` (${reason})` : ""}.` + (sec !== null ? ` Try again in ${inAbout(sec)}.` : ""), status, sec);
+}
 export const DEFAULT_RELAY = "https://api.meshkore.com";
 /**
  * `config.json` in the state directory: settings for clients that start this
@@ -37,12 +105,13 @@ export async function createCluster(base, name) {
     const http = base.replace(/^ws/, "http");
     const r = await fetch(`${http}/v1/clusters`, {
         method: "POST", redirect: "error",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", "user-agent": USER_AGENT },
         body: JSON.stringify({ name, visibility: "private" }),
         signal: AbortSignal.timeout(15_000),
     });
+    // One attempt: a refusal goes back to the person with what to do, never into a retry loop.
     if (!r.ok)
-        throw new Error(`the relay refused to create a cluster (HTTP ${r.status})`);
+        throw relayRefusal("create the team", r.status, await r.text().catch(() => ""), r.headers.get("retry-after"), !base.startsWith("unix:") && !isDaemon(base));
     const j = (await r.json());
     if (!j.cluster_id || !j.token || !/^c_[a-z0-9_-]{1,64}$/i.test(j.cluster_id) || !/^ck_[a-z0-9_-]{1,128}$/i.test(j.token))
         throw new Error("the relay's answer has no cluster id or token");
@@ -54,6 +123,7 @@ export const DAEMON_HELP = "https://api.meshkore.com/v1/standard/companions/daem
 export const DAEMON_PORT = 5573;
 export class DaemonUnavailable extends Error {
 }
+const isDaemon = (base) => new RegExp(`:${DAEMON_PORT}(/|$)`).test(base);
 /**
  * Mode 2: the machine's MeshKore daemon, as the other pieces find it —
  * `MESHKORE_DAEMON` when set, else the centralized daemon's port, plain HTTP on
@@ -66,7 +136,7 @@ export async function daemonBase() {
     for (const base of candidates) {
         try {
             relayBase(base);
-            const r = await fetch(`${base}/health`, { redirect: "error", signal: AbortSignal.timeout(2500) });
+            const r = await fetch(`${base}/health`, { redirect: "error", headers: { "user-agent": USER_AGENT }, signal: AbortSignal.timeout(2500) });
             if (r.status < 500)
                 return base;
         }

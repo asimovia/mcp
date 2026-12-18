@@ -15,10 +15,12 @@ const MAX_FRAME = 16 * 1024 * 1024;
 export class UpgradeError extends Error {
     status;
     body;
-    constructor(status, body) {
+    retryAfter;
+    constructor(status, body, retryAfter = null) {
         super(`websocket upgrade refused: HTTP ${status}`);
         this.status = status;
         this.body = body;
+        this.retryAfter = retryAfter;
     }
 }
 export class WS extends EventEmitter {
@@ -235,7 +237,8 @@ export function dial(url, opts = {}) {
             const rest = head.subarray(end + 4);
             if (status !== 101) {
                 // Give the body a moment to arrive: the relay explains refusals in JSON.
-                const finish = () => done(new UpgradeError(status || 0, Buffer.concat([rest, ...extra]).toString("utf8").slice(0, 500)));
+                const retryAfter = lines.find((l) => /^retry-after:/i.test(l))?.slice(12).trim() ?? null;
+                const finish = () => done(new UpgradeError(status || 0, Buffer.concat([rest, ...extra]).toString("utf8").slice(0, 500), retryAfter));
                 const extra = [];
                 sock.removeListener("data", onData);
                 sock.on("data", (x) => extra.push(x));

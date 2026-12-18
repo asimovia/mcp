@@ -18,7 +18,7 @@ import { backend, deleteSecret, secretAccount } from "../store/secrets.js";
 import { checkFile, projectDir, stateDir, subDir, shortHash } from "../paths.js";
 import { isTrustLevel, TRUST_LEVELS } from "../runtime/policy.js";
 import { readPeersRow } from "../runtime/project-policy.js";
-import { relayBase, stateConfig } from "../net/relay-api.js";
+import { USER_AGENT, relayBase, stateConfig } from "../net/relay-api.js";
 import { flag } from "./args.js";
 const out = (s) => void process.stdout.write(s + "\n");
 function backupsDir(client, project) {
@@ -263,7 +263,7 @@ export async function doctor() {
     const base = relayBase();
     try {
         const t0 = Date.now();
-        const r = await fetch(`${base}/v1/clusters?limit=1`, { signal: AbortSignal.timeout(8000) });
+        const r = await fetch(`${base}/v1/clusters?limit=1`, { headers: { "user-agent": USER_AGENT }, signal: AbortSignal.timeout(8000) });
         const skew = r.headers.get("date") ? Math.round((Date.parse(r.headers.get("date")) - Date.now()) / 1000) : null;
         out(`${ok(r.status < 500)}relay ${base} HTTP ${r.status} in ${Date.now() - t0} ms${skew !== null ? ` · clock skew ${skew}s` : ""}`);
     }

@@ -18,7 +18,7 @@ const GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_FRAME = 16 * 1024 * 1024;
 
 export class UpgradeError extends Error {
-  constructor(public status: number, public body: string) {
+  constructor(public status: number, public body: string, public retryAfter: string | null = null) {
     super(`websocket upgrade refused: HTTP ${status}`);
   }
 }
@@ -224,7 +224,8 @@ export function dial(url: string, opts: DialOptions = {}): Promise<WS> {
       const rest = head.subarray(end + 4);
       if (status !== 101) {
         // Give the body a moment to arrive: the relay explains refusals in JSON.
-        const finish = (): void => done(new UpgradeError(status || 0, Buffer.concat([rest, ...extra]).toString("utf8").slice(0, 500)));
+        const retryAfter = lines.find((l) => /^retry-after:/i.test(l))?.slice(12).trim() ?? null;
+        const finish = (): void => done(new UpgradeError(status || 0, Buffer.concat([rest, ...extra]).toString("utf8").slice(0, 500), retryAfter));
         const extra: Buffer[] = [];
         sock.removeListener("data", onData);
         sock.on("data", (x: Buffer) => extra.push(x));

@@ -9,6 +9,7 @@
  * `usage` and `agents` are added as entries of LOCAL_TOOLS (see EXTENSIONS),
  * each with its own handler over the same Runtime.
  */
+import { USER_AGENT } from "../net/relay-api.js";
 import { confirmLocal, localInvite, showInvite } from "../cli/dialog.js";
 import { listToolDefinitions } from "../../tools/index.js";
 import { RuntimeError } from "../runtime/runtime.js";
@@ -190,7 +191,7 @@ export function hostedEndpoint() {
 export async function callHosted(name, args) {
     const r = await fetch(hostedEndpoint(), {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", "user-agent": USER_AGENT },
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
         signal: AbortSignal.timeout(30_000),
     });

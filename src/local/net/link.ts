@@ -7,6 +7,7 @@
  * `collab.v1`: frames go up as parsed objects.
  */
 
+import { USER_AGENT, relayRefusal } from "./relay-api.js";
 import { EventEmitter } from "node:events";
 import { randomBytes } from "node:crypto";
 import { log } from "../log.js";
@@ -234,7 +235,7 @@ export class ClusterLink extends EventEmitter<LinkEvents> {
     const { url, socketPath } = this.url();
     let ws: WS;
     try {
-      ws = await dial(url, { socketPath, timeoutMs: this.timing.connectTimeoutMs });
+      ws = await dial(url, { socketPath, timeoutMs: this.timing.connectTimeoutMs, headers: { "User-Agent": USER_AGENT } });
     } catch (e) {
       if (this.stopped) return;
       const proof = e instanceof UpgradeError && e.status === 401 ? PROOF_ERRORS.find((p) => e.body.includes(p)) : undefined;
@@ -255,9 +256,11 @@ export class ClusterLink extends EventEmitter<LinkEvents> {
         log("warn", "cluster refused the connection", { cluster: this.o.cluster, status: e.status });
         return this.set("refused", proof ?? `HTTP ${e.status} ${e.body.slice(0, 160)}`);
       }
-      const why = e instanceof UpgradeError ? `HTTP ${e.status} ${e.body.slice(0, 160)}` : (e as Error).message;
-      // 429 (join_rate_limited and the like): wait at least what the relay asks.
-      const hint = e instanceof UpgradeError && e.status === 429 ? retryAfterMs(e.body) : null;
+      const refusal = e instanceof UpgradeError && e.status === 429 ? relayRefusal("connect to the team", 429, e.body, e.retryAfter) : null;
+      const why = refusal ? refusal.message : e instanceof UpgradeError ? `HTTP ${e.status} ${e.body.slice(0, 160)}` : (e as Error).message;
+      // 429 (join_rate_limited, the address shield): wait at least what the relay asks (header or body).
+      const hint = refusal ? (retryAfterMs(e instanceof UpgradeError ? e.body : "") ?? (refusal.retryAfterSec !== null ? Math.min(refusal.retryAfterSec * 1000, 10 * 60_000) : null)) : null;
+      if (refusal) log("warn", "the relay is rate-limiting this address", { cluster: this.o.cluster, retry_after_s: refusal.retryAfterSec });
       this.set("offline", why);
       return this.schedule(false, hint);
     }

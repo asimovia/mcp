@@ -8,6 +8,7 @@
  * connection for the same identity.
  */
 
+import { RelayRefused } from "../net/relay-api.js";
 import { createInterface } from "node:readline";
 import { log, setQuiet, redact } from "../log.js";
 import { MCPError } from "../../errors.js";
@@ -51,7 +52,7 @@ export async function runLocalTool(rt: Runtime, name: string, args: Json): Promi
     } else throw new RuntimeError("NOT_FOUND", `unknown tool '${name}'`);
   } catch (e) {
     isError = true;
-    const err = e instanceof RuntimeError || e instanceof MCPError ? { code: (e as { code: string }).code, message: e.message } : { code: "INTERNAL", message: (e as Error).message };
+    const err = e instanceof RuntimeError || e instanceof MCPError || e instanceof RelayRefused ? { code: (e as { code: string }).code, message: e.message } : { code: "INTERNAL", message: (e as Error).message };
     content = [{ type: "text", text: JSON.stringify({ error: { ...err, message: redact(err.message) } }) }];
   }
   const updates = updatesBlock(rt);
