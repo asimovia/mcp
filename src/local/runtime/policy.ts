@@ -42,6 +42,8 @@ export interface Limits {
   sendsPerMinutePeer: number;
   /** At most one `state` per peer in this window; the last one wins. */
   stateMinMs: number;
+  /** States owed to several peers within this window go out together (one group frame above 8). */
+  stateBatchMs: number;
 }
 
 export const DEFAULT_LIMITS: Limits = {
@@ -51,6 +53,7 @@ export const DEFAULT_LIMITS: Limits = {
   cooldownMs: 5_000,
   sendsPerMinutePeer: 20,
   stateMinMs: 10_000,
+  stateBatchMs: 250,
 };
 
 export interface Timing {

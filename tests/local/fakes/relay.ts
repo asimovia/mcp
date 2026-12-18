@@ -30,6 +30,9 @@ export interface FakeRelayOptions {
   now?: () => number;
 }
 
+/** A test's say on one join: refuse it (status + JSON body), or accept and close right after `ready`. */
+export type JoinRule = { status: number; body: Record<string, unknown> } | "drop-after-ready" | undefined;
+
 export { checkJoinProof } from "../../../src/local/net/hub.js";
 import { checkJoinProof } from "../../../src/local/net/hub.js";
 
@@ -37,7 +40,7 @@ export class FakeRelay {
   server: Server;
   clusters = new Map<string, { token: string; socks: Set<Sock> }>();
   /** Every frame a member wrote, with its sender. */
-  log: { from: string; frame: unknown }[] = [];
+  log: { from: string; frame: unknown; at?: number }[] = [];
   created = 0;
   /** Join attempts and their outcome, for assertions. */
   joins: { agent: string; result: string }[] = [];
@@ -49,6 +52,10 @@ export class FakeRelay {
   now: () => number;
   replaceNotice: "frame+close" | "frame-only";
   private nonces = new Map<string, number>();
+  /** Set by a test to refuse or cut joins (rate limits, flapping). */
+  onJoin: ((agent: string) => JoinRule) | null = null;
+  /** Upgrade attempts per agent, with their time (ms). */
+  attempts: { agent: string; at: number }[] = [];
 
   constructor(o: FakeRelayOptions = {}) {
     this.meta = o.meta !== false;
@@ -80,6 +87,9 @@ export class FakeRelay {
       if (u.searchParams.get("token") !== c.token) return refuse(socket, 401, { error: "invalid_cluster_token" });
       const agent = u.searchParams.get("agent") || "";
       if (!agent) return refuse(socket, 400, { error: "agent handle required" });
+      this.attempts.push({ agent, at: Date.now() });
+      const rule = this.onJoin?.(agent);
+      if (rule && rule !== "drop-after-ready") return refuse(socket, rule.status, rule.body);
       const didRaw = u.searchParams.get("did") || "";
       const did = didRaw.startsWith("did:key:") ? didRaw : null;
       const metaRaw = this.meta ? u.searchParams.get("meta") : null;
@@ -128,6 +138,7 @@ export class FakeRelay {
       }));
       if (!wasOnline) this.fanout(c.socks, me, { kind: "presence", agent, did, status: "online", ...(this.meta && metaRaw ? { meta: metaRaw } : {}) });
       ws.on("message", (text) => this.onMessage(c, me, text));
+      if (rule === "drop-after-ready") setTimeout(() => ws.close(1011, "test"), 20);
       ws.on("close", () => {
         if (me.replaced) return;
         c.socks.delete(me);
@@ -161,7 +172,7 @@ export class FakeRelay {
     } catch {
       parsed = undefined;
     }
-    this.log.push({ from: me.agent, frame: parsed ?? text });
+    this.log.push({ from: me.agent, frame: parsed ?? text, at: Date.now() });
     let to: string | string[] | null = null;
     let payload: unknown = text;
     if (parsed && typeof parsed === "object") {

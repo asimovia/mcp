@@ -15,9 +15,30 @@ export const DEFAULT_TIMING = {
     pingMs: 25_000,
     pongTimeoutMs: 10_000,
     backoffMinMs: 1_000,
-    backoffMaxMs: 60_000,
+    backoffMaxMs: 30_000,
     connectTimeoutMs: 15_000,
+    stableMs: 60_000,
+    framesPerSecond: 3,
+    framesPer10s: 40,
 };
+/** The relay's wait hint on a 429 (`retry_ms`), if the body carries one. */
+export function retryAfterMs(body) {
+    try {
+        const v = JSON.parse(body).retry_ms;
+        return typeof v === "number" && Number.isFinite(v) && v > 0 ? Math.min(v, 10 * 60_000) : null;
+    }
+    catch {
+        return null;
+    }
+}
+/**
+ * Reconnect delay (collab.v1 §9): exponential from `min` (doubling, capped at
+ * `max`) with full jitter, never shorter than the relay's `retry_ms`.
+ */
+export function backoffDelay(attempt, t, slow, retryMs, rnd = Math.random()) {
+    const cap = slow ? t.backoffMaxMs : Math.min(t.backoffMaxMs, t.backoffMinMs * 2 ** Math.min(Math.max(attempt - 1, 0), 16));
+    return Math.max(Math.round(cap * rnd), retryMs ?? 0, 50);
+}
 const PROOF_ERRORS = ["proof_required", "proof_invalid", "proof_expired", "proof_replayed"];
 /** The bytes a join proof signs. */
 export function proofInput(cluster, agent, ts, n) {
@@ -44,6 +65,13 @@ export class ClusterLink extends EventEmitter {
     pongDue = null;
     lastTick = 0;
     stopped = false;
+    stable = null;
+    /** Times of frames written in the last 10 s, and frames waiting for room. */
+    sentAt = [];
+    queue = [];
+    drain = null;
+    /** How many reconnect delays came from the relay's `retry_ms` (tests, status). */
+    honouredRetryMs = 0;
     constructor(o) {
         super();
         this.o = o;
@@ -57,7 +85,47 @@ export class ClusterLink extends EventEmitter {
     send(obj) {
         if (this.state !== "ready" || !this.ws)
             return false;
-        return this.ws.send(JSON.stringify(obj));
+        if (this.queue.length >= 256)
+            return false;
+        this.queue.push(JSON.stringify(obj));
+        this.pump();
+        return true;
+    }
+    /** Frames written in the last 10 s (paced: ≤ framesPerSecond a second, ≤ framesPer10s in 10 s). */
+    get recentFrames() {
+        const now = Date.now();
+        return this.sentAt.filter((t) => t > now - 10_000).length;
+    }
+    pump() {
+        if (this.drain)
+            return;
+        while (this.queue.length && this.ws) {
+            const now = Date.now();
+            this.sentAt = this.sentAt.filter((t) => t > now - 10_000);
+            const lastSecond = this.sentAt.filter((t) => t > now - 1000);
+            let wait = 0;
+            if (lastSecond.length >= this.timing.framesPerSecond)
+                wait = lastSecond[0] + 1000 - now;
+            if (this.sentAt.length >= this.timing.framesPer10s)
+                wait = Math.max(wait, this.sentAt[0] + 10_000 - now);
+            if (wait > 0) {
+                this.drain = setTimeout(() => {
+                    this.drain = null;
+                    this.pump();
+                }, wait + 1);
+                this.drain.unref();
+                return;
+            }
+            if (!this.ws.send(this.queue.shift()))
+                return this.dropQueue();
+            this.sentAt.push(now);
+        }
+    }
+    dropQueue() {
+        this.queue = [];
+        if (this.drain)
+            clearTimeout(this.drain);
+        this.drain = null;
     }
     close() {
         this.stopped = true;
@@ -138,8 +206,10 @@ export class ClusterLink extends EventEmitter {
                 return this.set("refused", proof ?? `HTTP ${e.status} ${e.body.slice(0, 160)}`);
             }
             const why = e instanceof UpgradeError ? `HTTP ${e.status} ${e.body.slice(0, 160)}` : e.message;
+            // 429 (join_rate_limited and the like): wait at least what the relay asks.
+            const hint = e instanceof UpgradeError && e.status === 429 ? retryAfterMs(e.body) : null;
             this.set("offline", why);
-            return this.schedule(false);
+            return this.schedule(false, hint);
         }
         if (this.stopped)
             return ws.close();
@@ -156,6 +226,10 @@ export class ClusterLink extends EventEmitter {
                 return;
             if (code === 4001)
                 return this.replaced();
+            // 1008: the relay closed a socket it kept refusing (rate or size). The backoff
+            // was not reset (the link was not stable), so this cannot become a loop.
+            if (code === 1008)
+                log("warn", "the relay closed the link for sending too fast", { cluster: this.o.cluster });
             this.set("offline", `closed ${code} ${reason}`.trim());
             this.schedule(false);
         });
@@ -191,7 +265,15 @@ export class ClusterLink extends EventEmitter {
             return;
         }
         if (kind === "ready") {
-            this.attempt = 0;
+            // The backoff resets only once the link has stayed up: a link that is accepted
+            // and dropped again keeps backing off (the relay admits a handle 10 times a minute).
+            if (this.stable)
+                clearTimeout(this.stable);
+            this.stable = setTimeout(() => {
+                this.stable = null;
+                this.attempt = 0;
+            }, this.timing.stableMs);
+            this.stable.unref();
             this.features = Array.isArray(f.features) ? f.features.filter((x) => typeof x === "string") : [];
             this.set("ready", "");
         }
@@ -236,6 +318,10 @@ export class ClusterLink extends EventEmitter {
         this.pongDue.unref();
     }
     clearTimers() {
+        if (this.stable)
+            clearTimeout(this.stable);
+        this.stable = null;
+        this.dropQueue();
         if (this.pinger)
             clearInterval(this.pinger);
         if (this.pongDue)
@@ -243,13 +329,13 @@ export class ClusterLink extends EventEmitter {
         this.pinger = null;
         this.pongDue = null;
     }
-    schedule(slow) {
+    schedule(slow, retryMs = null) {
         if (this.stopped || this.retry)
             return;
         this.attempt++;
-        const cap = Math.min(this.timing.backoffMaxMs, this.timing.backoffMinMs * 2 ** Math.min(this.attempt - 1, 16));
-        const base = slow ? this.timing.backoffMaxMs : cap;
-        const delay = Math.round(base * (0.5 + Math.random() * 0.5));
+        const delay = backoffDelay(this.attempt, this.timing, slow, retryMs);
+        if (retryMs)
+            this.honouredRetryMs++;
         this.retry = setTimeout(() => {
             this.retry = null;
             void this.connect();

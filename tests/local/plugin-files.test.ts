@@ -83,3 +83,9 @@ test("the plugin's options reach the code: relay and home from CLAUDE_PLUGIN_OPT
   const empty = run({ CLAUDE_PLUGIN_OPTION_RELAY: "", CLAUDE_PLUGIN_OPTION_HOME: home });
   assert.equal(empty.effective_relay, "https://api.meshkore.com");
 });
+
+test("the marketplace lists the plugin with a description (claude plugin validate warns otherwise)", () => {
+  const mk = JSON.parse(readFileSync(join(ROOT, ".claude-plugin/marketplace.json"), "utf8"));
+  assert.ok(typeof mk.description === "string" && mk.description.length > 20);
+  assert.equal(mk.plugins[0].source, "./plugin/meshkore");
+});

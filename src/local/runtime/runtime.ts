@@ -89,8 +89,16 @@ class Member {
   /** One entry per frame written, in order: the relay answers each with one `ack` or `error`. */
   acks: (string | null)[] = [];
   stateSent = new Map<string, number>();
-  stateWindow: number[] = [];
-  stateDue = new Map<string, NodeJS.Timeout>();
+  /** Peers owed this agent's latest state, sent together (one group frame above 8, §3.3). */
+  stateWant = new Set<string>();
+  stateTimer: NodeJS.Timeout | null = null;
+  /** State frames written: direct and group (tests, status). */
+  stateFrames = { dm: 0, grp: 0 };
+  clearState(): void {
+    if (this.stateTimer) clearTimeout(this.stateTimer);
+    this.stateTimer = null;
+    this.stateWant.clear();
+  }
   /** Frames that failed to open or to validate. Never shown to a model. */
   dropped = 0;
   isPrivate = false;
@@ -380,7 +388,7 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
     this.stopped = true;
     if (this.sweeper) clearInterval(this.sweeper);
     for (const m of this.members.values()) {
-      for (const t of m.stateDue.values()) clearTimeout(t);
+      m.clearState();
       m.link.close();
     }
     this.members.clear();
@@ -498,7 +506,7 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
 
   leave(cluster?: string): { cluster: string; agent: string } {
     const m = this.member(cluster);
-    for (const t of m.stateDue.values()) clearTimeout(t);
+    m.clearState();
     m.link.close();
     this.members.delete(m.cluster);
     deleteSecret(secretAccount(m.cluster, m.agent));
@@ -607,8 +615,7 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
         prev.online = false;
         m.peers.delete(name);
         m.lastState.delete(name);
-        clearTimeout(m.stateDue.get(name));
-        m.stateDue.delete(name);
+        m.stateWant.delete(name);
         this.rosterChanges.push(`${name} went offline`);
       }
       this.store.run("UPDATE peers SET online=0 WHERE cluster=? AND agent=? AND peer=?", m.cluster, m.agent, name);
@@ -676,7 +683,8 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
       return;
     }
     if (env.type === "state") {
-      if (payload.k !== "dm" || this.trust(m, from) === "observe" || nowSecs() - env.ts > 120) return;
+      // Direct, or one group frame to many (§3.3); a group frame's signature was checked above.
+      if (this.trust(m, from) === "observe" || nowSecs() - env.ts > 120) return;
       if ((m.lastState.get(from) ?? 0) > env.ts) return;
       m.lastState.set(from, env.ts);
       return this.onState(m, peer, env);
@@ -862,30 +870,71 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
     this.sendSealed(m, peer, receiptEnvelope(m.agent, id, thread, stage, reason), null);
   }
 
+  /** This agent's state is owed to a peer: batched, at most one per peer every stateMinMs. */
   private queueState(m: Member, peerName: string): void {
-    const last = m.stateSent.get(peerName) ?? 0;
-    const wait = last + this.limits.stateMinMs - Date.now();
-    const now = Date.now();
-    m.stateWindow = m.stateWindow.filter((t) => t > now - 10000);
-    // Leave half the relay's per-handle window for requests and receipts.
-    const spacing = m.stateWindow.length < 20 ? 0 : m.stateWindow[0]! + 10000 - now;
-    if (wait <= 0 && spacing <= 0) return this.sendState(m, peerName);
-    if (m.stateDue.has(peerName)) return; // the pending one will carry the latest state
-    const t = setTimeout(() => {
-      m.stateDue.delete(peerName);
-      this.queueState(m, peerName);
-    }, Math.max(wait, spacing, 1));
-    t.unref();
-    m.stateDue.set(peerName, t);
+    m.stateWant.add(peerName);
+    if (!m.stateTimer) this.armState(m, this.limits.stateBatchMs);
   }
 
-  private sendState(m: Member, peerName: string): void {
-    const peer = m.peers.get(peerName);
-    if (!peer?.verified || !peer.online || this.trust(m, peerName) === "observe") return;
-    if (this.sendSealed(m, peer, stateEnvelope(m.agent, this.own), null)) {
-      m.stateSent.set(peerName, Date.now());
-      m.stateWindow.push(Date.now());
+  private armState(m: Member, ms: number): void {
+    m.stateTimer = setTimeout(() => {
+      m.stateTimer = null;
+      this.flushState(m);
+    }, Math.max(ms, 1));
+    m.stateTimer.unref();
+  }
+
+  /**
+   * collab.v1 §3.3/§9: the state goes to every peer owed it whose 10 s spacing has
+   * passed: one group frame addressed to their handles when there are more than 8
+   * (N frames for a full exchange instead of N(N−1)), else one direct frame each.
+   */
+  private flushState(m: Member): void {
+    const now = Date.now();
+    let due: string[] = [];
+    let next = Infinity;
+    let latest = 0;
+    for (const name of m.stateWant) {
+      const peer = m.peers.get(name);
+      if (!peer?.verified || !peer.online || this.trust(m, name) === "observe") {
+        m.stateWant.delete(name);
+        continue;
+      }
+      const wait = (m.stateSent.get(name) ?? 0) + this.limits.stateMinMs - now;
+      latest = Math.max(latest, wait);
+      if (wait <= 0) due.push(name);
+      else next = Math.min(next, wait);
     }
+    // Owed to many: wait until all of them are due (at most stateMinMs) and send one group frame,
+    // rather than a trickle of directs as each peer's spacing ends.
+    if (m.stateWant.size > 8 && latest > 0) {
+      due = [];
+      next = latest;
+    }
+    if (due.length) {
+      const env = stateEnvelope(m.agent, this.own);
+      let sent: string[] = [];
+      if (due.length > 8) {
+        env.sig = signEnvelope(m.secret.ed, env as unknown as Record<string, unknown>);
+        const frame = { to: due, payload: seal(m.grp, "grp", m.id.did, "*", JSON.stringify(env)) };
+        if (this.write(m, frame, null)) {
+          sent = due;
+          m.stateFrames.grp++;
+        }
+      } else
+        for (const name of due)
+          if (this.sendSealed(m, m.peers.get(name)!, env, null)) {
+            sent.push(name);
+            m.stateFrames.dm++;
+          }
+      for (const name of sent) {
+        m.stateSent.set(name, now);
+        m.stateWant.delete(name);
+      }
+      // Not written (link down or its queue full): kept, tried again shortly.
+      if (sent.length < due.length) next = Math.min(next, 1000);
+    }
+    if (m.stateWant.size && next < Infinity && !m.stateTimer) this.armState(m, next);
   }
 
   getState(): PeerState {

@@ -1,6 +1,9 @@
 {
   "name": "meshkore",
-  "owner": { "name": "MeshKore" },
+  "owner": {
+    "name": "MeshKore"
+  },
+  "description": "MeshKore's Claude Code plugin: peer collaboration between coding agents over a private cluster, encrypted end to end.",
   "plugins": [
     {
       "name": "meshkore",

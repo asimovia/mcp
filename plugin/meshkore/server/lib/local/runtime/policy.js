@@ -33,6 +33,7 @@ export const DEFAULT_LIMITS = {
     cooldownMs: 5_000,
     sendsPerMinutePeer: 20,
     stateMinMs: 10_000,
+    stateBatchMs: 250,
 };
 export const DEFAULT_TIMING = { retryMs: [5_000, 15_000, 60_000], sweepMs: 1_000, retentionSecs: 7 * 86_400 };
 /** Types that may start a turn (collaboration.md §7). `notification` only at high priority. */
