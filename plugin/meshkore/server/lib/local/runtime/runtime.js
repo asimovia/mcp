@@ -1581,7 +1581,7 @@ export class Runtime extends EventEmitter {
         const said = peer && trust !== "observe" && !r.k.startsWith("plain") ? peer.state : undefined;
         const w = peer ? this.whois(m, peer) : undefined;
         return framePeerMessage(env, {
-            title: peerTitle({ handle: r.peer, kind: peer?.kind ?? "", name: w?.name, project: w?.project, role: said?.role, task: said?.task, type: env.type }),
+            title: peerTitle({ handle: r.peer, name: w?.name, role: said?.role, type: env.type }),
             peer: r.peer,
             kind: peer?.kind ?? "unknown",
             trust: r.k.startsWith("plain") ? "receive" : this.trust(m, r.peer),

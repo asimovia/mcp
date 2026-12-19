@@ -30,7 +30,6 @@ import { canOpenLinks, installedApp, newThreadLink, openInBackground, threadLink
 import { appThreadKey, readAppThread } from "./codex-queue.js";
 import { findOpenTeam } from "../runtime/open-teams.js";
 import { parseInvite } from "../protocol/invite.js";
-import { basename } from "node:path";
 import { createConversation } from "./codex-create.js";
 import { peerTitle } from "../runtime/policy.js";
 /** Timings. Changed only by tests. */
@@ -220,7 +219,7 @@ export async function bringVisible(rt, o = {}) {
     if (!asked && standing && reserve(rt.store, project, true)) {
         const mine = rt.members.get(cluster);
         const state = rt.getState();
-        const name = peerTitle({ handle: mine?.agent ?? "", name: rt.sessionName ?? undefined, kind: rt.kind, project: basename(project), role: state.role, task: state.task, type: "x" }).replace(/ — [a-z_]+$/, "");
+        const name = peerTitle({ handle: mine?.agent ?? "", name: rt.sessionName ?? undefined, role: state.role, type: "x" }).replace(/ — [a-z_]+$/, "");
         rt.store.setKv(pendingKey(project), JSON.stringify({ ...pending, ...(adm.invite ? { invite: adm.invite, ...(adm.relay ? { relay: adm.relay } : {}) } : {}) }));
         const made = await createConversation(app, { cwd: project, model: o.model, name, context: "A teammate's session of this project opened this conversation through MeshKore, so the person can see the work here. Join the team with the MeshKore cluster tool (action join, no name and no invite), then wait for requests.", first: JOIN_PROMPT });
         const url = made ? threadLink("thread", made.thread) : null;

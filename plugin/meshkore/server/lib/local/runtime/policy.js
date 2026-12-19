@@ -63,19 +63,14 @@ export function wakes(e) {
 }
 const word = (v, max) => (v ?? "").replace(/[^A-Za-z0-9 ._\/-]+/g, " ").replace(/\s+/g, " ").trim().slice(0, max);
 /**
- * The first line of a peer's message, which a client shows as the title of the conversation it
- * opens: the session's name or role, the tool and project it works in, and the id of its task.
- * "[Remote] quiniela · advisor · AC-49 — request". Built from the sender's own words cut to
- * letters, digits and a few signs: a label for the person, never an instruction.
+ * The first line of a peer's message, which is also the name of the conversation a client opens
+ * for it: "[Remote] advisor — request". "[Remote]" says another session started it; then the
+ * sender's session name (or role, or handle). The conversation sits under its project in the
+ * client's list, and one agent works on many tasks, so neither is written. Built from the
+ * sender's own words cut to letters, digits and a few signs: a label, never an instruction.
  */
 export function peerTitle(o) {
-    const who = word(o.name, 32) || word(o.role, 32) || word(o.handle, 48) || "a teammate";
-    const role = word(o.role, 32);
-    // The id of a task or initiative, as projects write them (AC-49, V2-650, INI-100).
-    const id = /\b[A-Z][A-Z0-9]{0,9}-\d{1,6}\b/.exec(o.task ?? "")?.[0] ?? "";
-    // "[Remote]" marks a conversation another session started; then project, agent and task.
-    const parts = [word(o.project, 32), `${who}${role && role !== who ? `, ${role}` : ""}`, id].filter(Boolean);
-    return `[Remote] ${parts.join(" · ")} — ${word(o.type, 16)}`;
+    return `[Remote] ${word(o.name, 32) || word(o.role, 32) || word(o.handle, 48) || "a teammate"} — ${word(o.type, 16)}`;
 }
 /**
  * The fixed frame around peer text. The boundary is random per message, so
