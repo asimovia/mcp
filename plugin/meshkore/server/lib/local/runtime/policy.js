@@ -66,16 +66,18 @@ const word = (v, max) => (v ?? "").replace(/[^A-Za-z0-9 ._\/-]+/g, " ").replace(
 /**
  * The first line of a peer's message, which a client shows as the title of the conversation it
  * opens: the session's name or role, the tool and project it works in, and the id of its task.
- * "advisor (Claude Code · quiniela) · AC-49 — request". Built from the sender's own words cut to
+ * "[Remote] quiniela · advisor (Claude Code) · AC-49 — request". Built from the sender's own words cut to
  * letters, digits and a few signs: a label for the person, never an instruction.
  */
 export function peerTitle(o) {
     const who = word(o.name, 32) || word(o.role, 32) || word(o.handle, 48) || "a teammate";
     const role = word(o.role, 32);
-    const from = [CLIENTS[o.kind] ?? word(o.kind, 16), word(o.project, 32)].filter(Boolean).join(" · ");
+    const tool = CLIENTS[o.kind] ?? word(o.kind, 16);
     // The id of a task or initiative, as projects write them (AC-49, V2-650, INI-100).
     const id = /\b[A-Z][A-Z0-9]{0,9}-\d{1,6}\b/.exec(o.task ?? "")?.[0] ?? "";
-    return `MeshKore · ${who}${role && role !== who ? `, ${role}` : ""}${from ? ` (${from})` : ""}${id ? ` · ${id}` : ""} — ${word(o.type, 16)}`;
+    // "[Remote]" marks a conversation another session started; then project, agent and task.
+    const parts = [word(o.project, 32), `${who}${role && role !== who ? `, ${role}` : ""}${tool ? ` (${tool})` : ""}`, id].filter(Boolean);
+    return `[Remote] ${parts.join(" · ")} — ${word(o.type, 16)}`;
 }
 /**
  * The fixed frame around peer text. The boundary is random per message, so

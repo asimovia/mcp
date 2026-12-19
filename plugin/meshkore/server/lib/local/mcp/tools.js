@@ -55,7 +55,7 @@ const cluster = {
             thread: { type: "string", description: `create/join. ${THREAD_PARAM}` },
             detail: { type: "boolean", description: "members: also return each peer's full record" },
             client: { type: "string", enum: [...BRINGABLE], description: "bring" },
-            model: { type: "string", description: "bring, headless" },
+            model: { type: "string", description: "bring: model id" },
             headless: { type: "boolean", description: "bring" },
             handle: { type: "string", description: "dismiss: its handle" },
             folder: { type: "string", description: "link/unlink (default: this project)" },
@@ -130,6 +130,12 @@ const cluster = {
                 const open = asked ? pendingOpenTeam(asked) : null;
                 if (open) {
                     const r = await rt.openTeam(open.team, str(a.agent_name), open.mode, false);
+                    return bind(noted({ ...r, link: await rt.connectionState(r.cluster) }, first, "This is the team a session of this project asked Codex into."));
+                }
+                // Not an open team of this computer, and the person's linked folder lets agents bring Codex in: the invite is the
+                // one this user's store already holds. No dialog, nothing through chat.
+                if (asked?.invite) {
+                    const r = rt.join(asked.invite, str(a.agent_name), { relay: asked.relay ?? str(a.relay) });
                     return bind(noted({ ...r, link: await rt.connectionState(r.cluster) }, first, "This is the team a session of this project asked Codex into."));
                 }
                 const r = rt.join(await localInvite(), str(a.agent_name), { relay: str(a.relay) });

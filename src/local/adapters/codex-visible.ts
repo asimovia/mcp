@@ -32,6 +32,9 @@ import { appThreadKey, readAppThread } from "./codex-queue.js";
 import { findOpenTeam } from "../runtime/open-teams.js";
 import { parseInvite, type Transport } from "../protocol/invite.js";
 import type { Store } from "../store/db.js";
+import { basename } from "node:path";
+import { createConversation } from "./codex-create.js";
+import { peerTitle } from "../runtime/policy.js";
 
 /** Timings. Changed only by tests. */
 export const visibleLimits = {
@@ -43,6 +46,8 @@ export const visibleLimits = {
   againMs: 120_000,
   /** New conversations this user's sessions may open in an hour, all projects together. */
   perHour: 6,
+  /** How long a caller waits for a conversation made here (nobody has to press anything) to join the team. */
+  startedWaitMs: 60_000,
   /** How long a pending join stands. */
   pendingMs: 15 * 60_000,
 };
@@ -61,6 +66,12 @@ export interface PendingJoin {
   transport: Transport;
   /** The name of the open team of this computer, when it is one. */
   team?: string;
+  /**
+   * The team's invite, for a team that is not an open team of this computer. Written only where the person linked the
+   * folder and let agents bring Codex in; kept in this user's own store (which already holds it), never in a link or a message.
+   */
+  invite?: string;
+  relay?: string;
   expires: number;
 }
 
@@ -77,7 +88,7 @@ export function takePendingJoin(store: Store, project: string): PendingJoin | nu
     store.setKv(pendingKey(dir), null);
     try {
       const j = JSON.parse(raw) as Partial<PendingJoin>;
-      const ok = typeof j.cluster === "string" && (j.transport === "direct" || j.transport === "daemon" || j.transport === "relay") && typeof j.expires === "number" && j.expires > Date.now() && (j.team === undefined || typeof j.team === "string");
+      const ok = typeof j.cluster === "string" && (j.transport === "direct" || j.transport === "daemon" || j.transport === "relay") && typeof j.expires === "number" && j.expires > Date.now() && (j.team === undefined || typeof j.team === "string") && (j.invite === undefined || typeof j.invite === "string") && (j.relay === undefined || typeof j.relay === "string");
       return ok ? (j as PendingJoin) : null;
     } catch {
       return null;
@@ -230,7 +241,30 @@ export async function bringVisible(rt: Runtime, o: { cluster?: string; model?: s
       (o.model ? " The model cannot be set from here: the person picks it in Codex." : ""),
   });
   let opened = false;
-  if (!asked && reserve(rt.store, project, true)) {
+  // The person linked this folder and let agents bring Codex in: the conversation is made for them, named, with the
+  // model asked for, and starts by itself. Nothing to press and nothing to answer; they see it in the application.
+  const standing = link?.bring === "advise" || link?.bring === "edit";
+  if (!asked && standing && reserve(rt.store, project, true)) {
+    const mine = rt.members.get(cluster);
+    const state = rt.getState();
+    const name = peerTitle({ handle: mine?.agent ?? "", name: rt.sessionName ?? undefined, kind: rt.kind, project: basename(project), role: state.role, task: state.task, type: "x" }).replace(/ — [a-z_]+$/, "");
+    rt.store.setKv(pendingKey(project), JSON.stringify({ ...pending, ...(adm.invite ? { invite: adm.invite, ...(adm.relay ? { relay: adm.relay } : {}) } : {}) }));
+    const made = await createConversation(app, { cwd: project, model: o.model, name, context: "A teammate's session of this project opened this conversation through MeshKore, so the person can see the work here. Join the team with the MeshKore cluster tool (action join, no name and no invite), then wait for requests.", first: JOIN_PROMPT });
+    const url = made ? threadLink("thread", made.thread) : null;
+    if (made && url && (await openInBackground(url, app))) {
+      const came = await awaited(rt, cluster, project, visibleLimits.startedWaitMs);
+      const model = made.model ? ` It runs ${made.model}${o.model && made.model !== o.model ? ` (the model asked for, ${o.model}, is not one this Codex has: its default was used)` : ""}.` : "";
+      if (came)
+        return { peer: came.agent, started: true, visible: true, conversation: name, ...(made.model ? { model: made.model } : {}), note: `A conversation named "${name}" was opened in the Codex application and Codex joined this team from it: the person sees it there and can write in it.${model} Ask it with send.` };
+      return { opened: true, visible: true, conversation: name, ...(made.model ? { model: made.model } : {}), note: `A conversation named "${name}" was opened in the Codex application and started by itself; Codex has not joined the team yet.${model} This is not a failure: nobody has to press anything. Look at cluster members in a moment (roster changes are attached to tool results) and then ask it with send; do not call bring again before ${Math.round(visibleLimits.againMs / 60_000) || 1} minutes have passed.` };
+    }
+    // It could not be made: the conversation the person confirms with Enter is opened instead (the turn is already taken).
+    rt.store.setKv(pendingKey(project), JSON.stringify(pending));
+    const fallback = newThreadLink(project, JOIN_PROMPT);
+    if (!fallback || !(await openInBackground(fallback, app)))
+      throw new RuntimeError("APP_NOT_REACHED", `The Codex application did not take the request, so nothing was opened. Ask the person to open Codex in this project and tell it ${say}. Do not open or drive any application.`);
+    opened = true;
+  } else if (!asked && reserve(rt.store, project, true)) {
     rt.store.setKv(pendingKey(project), JSON.stringify(pending));
     const url = newThreadLink(project, JOIN_PROMPT);
     if (!url || !(await openInBackground(url, app)))

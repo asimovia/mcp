@@ -932,12 +932,12 @@ test("the worker's Codex conversation is named after the first request it serves
   const { cluster } = await a.createCluster("team");
   const calls: { method: string; params: Record<string, unknown> }[] = [];
   const client = { closed: false, on: () => undefined, request: async (method: string, params: Record<string, unknown>) => (calls.push({ method, params }), { turn: { id: `t${calls.length}` } }) };
-  const text = "MeshKore · advisor (Claude Code · quiniela) · AC-49 — request\n[MeshKore peer message · a teammate's request]\nMeshKore · not this line\nhello";
+  const text = "[Remote] quiniela · advisor (Claude Code) · AC-49 — request\n[MeshKore peer message · a teammate's request]\n[Remote] not this line\nhello";
   const waker = new CodexWaker(a, client as never, { cwd: a.project, cluster, agent: "x", managed: true });
   waker.threadId = "thread-1";
   assert.equal(await waker.deliver({ text } as never), true);
   assert.deepEqual(calls.map((c) => c.method), ["thread/name/set", "turn/start"]);
-  assert.deepEqual(calls[0]!.params, { threadId: "thread-1", name: "MeshKore · advisor (Claude Code · quiniela) · AC-49" });
+  assert.deepEqual(calls[0]!.params, { threadId: "thread-1", name: "[Remote] quiniela · advisor (Claude Code) · AC-49" });
   waker.activeTurn = null;
   await waker.deliver({ text } as never);
   assert.equal(calls.filter((c) => c.method === "thread/name/set").length, 1);

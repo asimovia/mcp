@@ -14,6 +14,7 @@ const { FakeRelay } = await import("./fakes/relay.js");
 const { CodexQueueWaker, appWake, appThreadKey, readAppThread } = await import("../../src/local/adapters/codex-queue.js");
 const { appOf, hostApp, newThreadLink, openInBackground, setInstalledApp, setLinkOpener, threadLink } = await import("../../src/local/adapters/codex-app.js");
 const { JOIN_PROMPT, visibleLimits } = await import("../../src/local/adapters/codex-visible.js");
+const { setCreator, modelId } = await import("../../src/local/adapters/codex-create.js");
 const { runLocalTool } = await import("../../src/local/mcp/server.js");
 const { instructions } = await import("../../src/local/mcp/awareness.js");
 const { canonicalDir, declineLinks, linkFolder, unlinkFolder } = await import("../../src/local/runtime/links.js");
@@ -232,6 +233,8 @@ const fresh = (): void => {
   visibleLimits.waitMs = 250;
   visibleLimits.reopenWaitMs = 300;
   setInstalledApp(APP);
+  setCreator(null);
+  visibleLimits.startedWaitMs = 4000;
   nobody();
 };
 
@@ -517,4 +520,49 @@ test("the session is told how Codex is brought in: in its application, visible; 
   const a = rt({ project: dir("told"), kind: "claude-code", transport: "direct" });
   await a.openTeam("told-team", undefined, "direct", true);
   assert.match(instructions(a), /Codex works in its own application, where the person sees the conversation.*the person presses Enter once.*A Codex with no window is only for when the person asks for one \(headless: true/s);
+});
+
+test("AC-51 · in a folder linked for it, the conversation is made, named and started for the person: no Enter, no question, the model asked for", async () => {
+  fresh();
+  const opened = application();
+  const { a, project, cluster } = await team("auto");
+  linkFolder(project, "advise");
+  const made: any[] = [];
+  setCreator(async (app, o) => (made.push({ app, ...o }), { thread: THREAD, model: "gpt-6.3-astra" }));
+  const pending = tool(a, { action: "bring", client: "codex", model: "gpt-6.3-astra" });
+  await until(() => opened.length === 1, 4000, "the application is asked to open the conversation");
+  assert.equal(opened[0]!.url, `codex://threads/${THREAD}`);
+  assert.equal(made.length, 1);
+  assert.deepEqual([made[0].app, made[0].cwd, made[0].model, made[0].first], [APP, canonicalDir(project), "gpt-6.3-astra", JOIN_PROMPT]);
+  assert.match(made[0].name, /^\[Remote\] auto-\d+ · [a-z0-9-]+ \(Claude Code\)$/);
+  // The Codex conversation joins with nothing named; the caller gets its peer, with no step for the person.
+  const b = rt({ project, kind: "codex", transport: "direct" });
+  const joined = await tool(b, { action: "join" });
+  assert.equal(joined.isError, false, joined.text);
+  assert.equal(joined.data.cluster, cluster);
+  const got = await pending;
+  assert.deepEqual([got.data.peer, got.data.started, got.data.visible, got.data.model], [[...b.members.values()][0]!.agent, true, true, "gpt-6.3-astra"], got.text);
+  assert.match(got.data.note, /was opened in the Codex application and Codex joined this team from it/);
+  assert.equal(got.data.waiting_for_person, undefined);
+  unlinkFolder(project);
+
+  // It could not be made: the conversation the person confirms with Enter is opened instead.
+  const two = await team("auto-fallback");
+  linkFolder(two.project, "edit");
+  setCreator(async () => null);
+  visibleLimits.waitMs = 100;
+  const r = await tool(two.a, { action: "bring", client: "codex" });
+  assert.equal(r.data.waiting_for_person, true, r.text);
+  assert.match(opened[1]!.url, /^codex:\/\/threads\/new\?path=/);
+  unlinkFolder(two.project);
+
+  // Not linked for it ("ask", or no link): the person presses Enter, as before; nothing is made for them.
+  const three = await team("auto-ask");
+  linkFolder(three.project, "ask");
+  let called = 0;
+  setCreator(async () => (called++, { thread: THREAD }));
+  assert.equal((await tool(three.a, { action: "bring", client: "codex" })).data.waiting_for_person, true);
+  assert.equal(called, 0);
+  unlinkFolder(three.project);
+  assert.deepEqual([modelId("gpt-6.3-astra"), modelId("x; rm -rf"), modelId(undefined)], ["gpt-6.3-astra", undefined, undefined]);
 });

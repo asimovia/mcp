@@ -469,7 +469,7 @@ export class CodexWaker implements Waker {
     // The conversation is named after the first request it serves, so the person finds it in the list:
     // who asked, from which tool and project, for which task. A session's own conversation keeps its name.
     if (this.o.managed && this.named !== threadId) {
-      const title = /^MeshKore · [^\n]{1,200}$/m.exec(b.text)?.[0];
+      const title = /^\[Remote\] [^\n]{1,200}$/m.exec(b.text)?.[0];
       if (title) {
         this.named = threadId;
         await this.client.request("thread/name/set", { threadId, name: title.replace(/ — [a-z_]+$/, "") }).catch(() => undefined);
