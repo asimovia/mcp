@@ -103,23 +103,21 @@ export interface FramedPeer {
   title?: string;
 }
 
-const CLIENTS: Record<string, string> = { "claude-code": "Claude Code", claude: "Claude Code", codex: "Codex", "codex-managed": "Codex, no window" };
 const word = (v: string | undefined, max: number): string => (v ?? "").replace(/[^A-Za-z0-9 ._\/-]+/g, " ").replace(/\s+/g, " ").trim().slice(0, max);
 
 /**
  * The first line of a peer's message, which a client shows as the title of the conversation it
  * opens: the session's name or role, the tool and project it works in, and the id of its task.
- * "[Remote] quiniela · advisor (Claude Code) · AC-49 — request". Built from the sender's own words cut to
+ * "[Remote] quiniela · advisor · AC-49 — request". Built from the sender's own words cut to
  * letters, digits and a few signs: a label for the person, never an instruction.
  */
-export function peerTitle(o: { name?: string; role?: string; handle: string; kind: string; project?: string; task?: string; type: string }): string {
+export function peerTitle(o: { name?: string; role?: string; handle: string; kind?: string; project?: string; task?: string; type: string }): string {
   const who = word(o.name, 32) || word(o.role, 32) || word(o.handle, 48) || "a teammate";
   const role = word(o.role, 32);
-  const tool = CLIENTS[o.kind] ?? word(o.kind, 16);
   // The id of a task or initiative, as projects write them (AC-49, V2-650, INI-100).
   const id = /\b[A-Z][A-Z0-9]{0,9}-\d{1,6}\b/.exec(o.task ?? "")?.[0] ?? "";
   // "[Remote]" marks a conversation another session started; then project, agent and task.
-  const parts = [word(o.project, 32), `${who}${role && role !== who ? `, ${role}` : ""}${tool ? ` (${tool})` : ""}`, id].filter(Boolean);
+  const parts = [word(o.project, 32), `${who}${role && role !== who ? `, ${role}` : ""}`, id].filter(Boolean);
   return `[Remote] ${parts.join(" · ")} — ${word(o.type, 16)}`;
 }
 

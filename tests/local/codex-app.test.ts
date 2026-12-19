@@ -534,7 +534,7 @@ test("AC-51 · in a folder linked for it, the conversation is made, named and st
   assert.equal(opened[0]!.url, `codex://threads/${THREAD}`);
   assert.equal(made.length, 1);
   assert.deepEqual([made[0].app, made[0].cwd, made[0].model, made[0].first], [APP, canonicalDir(project), "gpt-6.3-astra", JOIN_PROMPT]);
-  assert.match(made[0].name, /^\[Remote\] auto-\d+ · [a-z0-9-]+ \(Claude Code\)$/);
+  assert.match(made[0].name, /^\[Remote\] auto-\d+ · [a-z0-9-]+$/);
   // The Codex conversation joins with nothing named; the caller gets its peer, with no step for the person.
   const b = rt({ project, kind: "codex", transport: "direct" });
   const joined = await tool(b, { action: "join" });
