@@ -1,6 +1,6 @@
 {
   "name": "@meshkore/mcp",
-  "version": "0.5.5",
+  "version": "0.5.6",
   "private": true,
   "type": "module",
   "description": "MeshKore collaboration for coding agents: Claude Code, Codex and others talk as peers in a private, end-to-end encrypted cluster. Also the MeshKore network's MCP server.",

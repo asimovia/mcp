@@ -42,7 +42,7 @@ import {
   DEFAULT_LIMITS,
   DEFAULT_TIMING,
   DEFAULT_TRUST_PRIVATE,
-  framePeerMessage,
+  framePeerMessage, peerTitle,
   isTrustLevel,
   requiredLevel,
   trustRank,
@@ -1590,7 +1590,12 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
   private frameRow(m: Member, r: InboxRow): string {
     const env = JSON.parse(r.envelope) as Envelope;
     const peer = m.peers.get(r.peer);
+    const trust = r.k.startsWith("plain") ? "receive" : this.trust(m, r.peer);
+    // What the sender says of itself (role, task) is shown only above "observe", like in the roster.
+    const said = peer && trust !== "observe" && !r.k.startsWith("plain") ? peer.state : undefined;
+    const w = peer ? this.whois(m, peer) : undefined;
     return framePeerMessage(env, {
+      title: peerTitle({ handle: r.peer, kind: peer?.kind ?? "", name: w?.name, project: w?.project, role: said?.role, task: said?.task, type: env.type }),
       peer: r.peer,
       kind: peer?.kind ?? "unknown",
       trust: r.k.startsWith("plain") ? "receive" : this.trust(m, r.peer),

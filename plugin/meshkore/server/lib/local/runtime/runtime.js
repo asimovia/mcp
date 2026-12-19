@@ -26,7 +26,7 @@ import { DirectHub, newDirectCluster, tokenHash } from "../net/hub.js";
 import { deleteSecret, getSecret, putSecret, secretAccount } from "../store/secrets.js";
 import { NAME_RETENTION_MS, Store } from "../store/db.js";
 import { nowSecs, unb64u } from "../util/enc.js";
-import { DEFAULT_LIMITS, DEFAULT_TIMING, DEFAULT_TRUST_PRIVATE, framePeerMessage, isTrustLevel, requiredLevel, trustRank, wakes, } from "./policy.js";
+import { DEFAULT_LIMITS, DEFAULT_TIMING, DEFAULT_TRUST_PRIVATE, framePeerMessage, peerTitle, isTrustLevel, requiredLevel, trustRank, wakes, } from "./policy.js";
 class Member {
     row;
     secret;
@@ -1576,7 +1576,12 @@ export class Runtime extends EventEmitter {
     frameRow(m, r) {
         const env = JSON.parse(r.envelope);
         const peer = m.peers.get(r.peer);
+        const trust = r.k.startsWith("plain") ? "receive" : this.trust(m, r.peer);
+        // What the sender says of itself (role, task) is shown only above "observe", like in the roster.
+        const said = peer && trust !== "observe" && !r.k.startsWith("plain") ? peer.state : undefined;
+        const w = peer ? this.whois(m, peer) : undefined;
         return framePeerMessage(env, {
+            title: peerTitle({ handle: r.peer, kind: peer?.kind ?? "", name: w?.name, project: w?.project, role: said?.role, task: said?.task, type: env.type }),
             peer: r.peer,
             kind: peer?.kind ?? "unknown",
             trust: r.k.startsWith("plain") ? "receive" : this.trust(m, r.peer),
