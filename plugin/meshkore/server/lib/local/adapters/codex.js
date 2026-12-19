@@ -431,6 +431,7 @@ export class CodexWaker {
         else if (this.rt.getState().status === "authentication_required")
             this.rt.setState({ status: "ready", task: "" });
     }
+    named = "";
     ready() {
         return !this.client.closed && !!this.threadId && this.auth !== "required";
     }
@@ -440,6 +441,15 @@ export class CodexWaker {
             return false;
         const input = text(b.text);
         this.lastAttended = false;
+        // The conversation is named after the first request it serves, so the person finds it in the list:
+        // who asked, from which tool and project, for which task. A session's own conversation keeps its name.
+        if (this.o.managed && this.named !== threadId) {
+            const title = /^MeshKore · [^\n]{1,200}$/m.exec(b.text)?.[0];
+            if (title) {
+                this.named = threadId;
+                await this.client.request("thread/name/set", { threadId, name: title.replace(/ — [a-z_]+$/, "") }).catch(() => undefined);
+            }
+        }
         for (let attempt = 0; attempt < 3; attempt++) {
             // Asked again before every attempt: a steer that was refused is not followed by a start the gate never saw.
             if (this.o.gate && !this.o.gate())

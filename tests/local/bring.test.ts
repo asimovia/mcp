@@ -926,3 +926,25 @@ test("review 2 · N5 · the gate is asked before every attempt: a steer refused 
   assert.equal(await waker.deliver({ text: "hello" } as never), true);
   assert.deepEqual(calls, ["turn/start"]);
 });
+
+test("the worker's Codex conversation is named after the first request it serves, once; a person's own conversation is never renamed", async () => {
+  const a = fresh("named");
+  const { cluster } = await a.createCluster("team");
+  const calls: { method: string; params: Record<string, unknown> }[] = [];
+  const client = { closed: false, on: () => undefined, request: async (method: string, params: Record<string, unknown>) => (calls.push({ method, params }), { turn: { id: `t${calls.length}` } }) };
+  const text = "MeshKore · advisor (Claude Code · quiniela) · AC-49 — request\n[MeshKore peer message · a teammate's request]\nMeshKore · not this line\nhello";
+  const waker = new CodexWaker(a, client as never, { cwd: a.project, cluster, agent: "x", managed: true });
+  waker.threadId = "thread-1";
+  assert.equal(await waker.deliver({ text } as never), true);
+  assert.deepEqual(calls.map((c) => c.method), ["thread/name/set", "turn/start"]);
+  assert.deepEqual(calls[0]!.params, { threadId: "thread-1", name: "MeshKore · advisor (Claude Code · quiniela) · AC-49" });
+  waker.activeTurn = null;
+  await waker.deliver({ text } as never);
+  assert.equal(calls.filter((c) => c.method === "thread/name/set").length, 1);
+  // Not the worker: the conversation is the person's, and keeps the name it has.
+  calls.length = 0;
+  const own = new CodexWaker(a, client as never, { cwd: a.project, cluster, agent: "y" });
+  own.threadId = "thread-2";
+  await own.deliver({ text } as never);
+  assert.deepEqual(calls.map((c) => c.method), ["turn/start"]);
+});
