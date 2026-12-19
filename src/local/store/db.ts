@@ -98,6 +98,9 @@ CREATE TABLE IF NOT EXISTS handle_moves(
   PRIMARY KEY(cluster, handle, did));
 `;
 
+/** Where the conversation of a session hosted by the Codex application is kept, per membership. Removed with the membership and when its handle changes hands. */
+export const appThreadKey = (cluster: string, agent: string): string => `codex-app-thread|${cluster}|${agent}`;
+
 export interface MembershipRow {
   cluster: string;
   agent: string;
@@ -366,6 +369,8 @@ export class Store {
         this.run(`UPDATE ${t} SET agent=? WHERE cluster=? AND agent=?`, to, row.cluster, row.agent);
       }
       this.run("DELETE FROM memberships WHERE cluster=? AND agent=?", row.cluster, row.agent);
+      // A handle that changes hands carries no conversation with it: the session that holds one records it again.
+      for (const h of [row.agent, to]) this.run("DELETE FROM kv WHERE k=?", appThreadKey(row.cluster, h));
       this.run("DELETE FROM claims WHERE cluster=? AND agent=?", row.cluster, row.agent);
       this.putMembership(next);
       this.run("INSERT OR REPLACE INTO claims(cluster,agent,instance,pid) VALUES(?,?,?,?)", row.cluster, to, instance, process.pid);
@@ -381,6 +386,7 @@ export class Store {
   deleteMembership(cluster: string, agent: string): void {
     for (const t of ["memberships", "peers", "peer_keys", "outbox", "inbox", "threads", "claims", "activations", "notices", "sessions"])
       this.run(`DELETE FROM ${t} WHERE cluster=? AND agent=?`, cluster, agent);
+    this.run("DELETE FROM kv WHERE k=?", appThreadKey(cluster, agent));
   }
 
   /**

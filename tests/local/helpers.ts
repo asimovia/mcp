@@ -10,6 +10,8 @@ export function isolate(): string {
   process.env.MESHKORE_LOG = "off";
   // No test opens a dialog on the machine it runs on: questions are answered through the dialog hook.
   process.env.MESHKORE_DIALOGS = "off";
+  // No test hands a link to an application on the machine it runs on: links go to the opener hook.
+  process.env.MESHKORE_APP_LINKS = "off";
   // A test started from inside a client must not take that client's session for its own.
   delete process.env.CLAUDE_CODE_SESSION_ID;
   delete process.env.CODEX_THREAD_ID;

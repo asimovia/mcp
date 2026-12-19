@@ -72,7 +72,7 @@ test("named through the tool: the handle becomes <client>-<project>-<name>, and 
   // Until it has a name, the session is told to take one by itself.
   assert.match(instructions(a), /no name yet.*name it yourself, without asking the person/s);
   // A peer that is not in the team: Codex on this computer the session brings in itself, anything else the person does; never by driving another application.
-  assert.match(instructions(a), /Codex on this computer: bring it in yourself with the cluster tool \(action bring, client codex\).*do not open or drive other applications.*only the person can bring it in.*join the MeshKore team <team name>.*never through chat/s);
+  assert.match(instructions(a), /Codex on this computer: bring it in yourself with the cluster tool \(action bring, client codex\).*Do not open or drive other applications yourself.*only the person can bring it in.*join the MeshKore team <team name>.*never through chat/s);
   const first = await tool(a, "cluster", { action: "status" });
   assert.match(first.rest, /this session has no name yet/);
   // A message the peer could not send yet, addressed to the handle about to change.

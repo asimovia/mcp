@@ -93,6 +93,15 @@ const tool = async (r: RT, args: Record<string, unknown>, name = "cluster"): Pro
   return { data: JSON.parse(res.content[0]!.text), text: res.content.map((c) => c.text).join("\n"), isError: !!res.isError };
 };
 /** The person's answers to dialogs; every question is recorded. With none left, the dialog is closed. */
+/** The person says yes to every question; each one is recorded. */
+function yes(): { asked: { kind: string; text: string }[] } {
+  const asked: { kind: string; text: string }[] = [];
+  setDialogHook(async (kind, text) => {
+    asked.push({ kind, text });
+    return "ok";
+  });
+  return { asked };
+}
 function person(...list: string[]): { asked: { kind: string; text: string }[] } {
   const asked: { kind: string; text: string }[] = [];
   setDialogHook(async (kind, text) => {
@@ -125,17 +134,17 @@ test("a cloud team: the person confirms; the invite goes on standard input; a re
   const { invite, cluster } = await a.createCluster("team");
   // Not confirmed (no dialog on this machine): nothing starts, and the person's one line is named.
   setDialogHook(null);
-  const no = await tool(a, { action: "bring", client: "codex" });
+  const no = await tool(a, { action: "bring", client: "codex", headless: true });
   assert.equal(no.data.error.code, "NOT_CONFIRMED");
-  assert.match(no.data.error.message, /Nothing was started\..*do not start Codex another way.*meshkore link <folder>/s);
+  assert.match(no.data.error.message, /A Codex with no window is started only with the person's yes in a local dialog, for each start.*Nothing was started\..*do not start Codex another way/s);
   assert.equal(workers().length, 0);
 
   const p = person("ok");
   // What a model might add is not a parameter: no sandbox, folder, executable or configuration is taken from the call.
-  const r = await tool(a, { action: "bring", client: "codex", model: "gpt-6-astra", sandbox: "danger-full-access", folder: "/", project: "/", codex_bin: "/bin/sh", config: ["x=1"], agent_name: "root" });
+  const r = await tool(a, { action: "bring", client: "codex", headless: true, model: "gpt-6-astra", sandbox: "danger-full-access", folder: "/", project: "/", codex_bin: "/bin/sh", config: ["x=1"], agent_name: "root" });
   assert.equal(r.isError, false, r.text);
   assert.equal(p.asked.length, 1);
-  assert.match(p.asked[0]!.text, /start Codex for this project.*\(a cloud team\).*cannot change any file\..*can read any file this computer user can read, not only this folder, and can tell its teammates.*It approves nothing/s);
+  assert.match(p.asked[0]!.text, /start a Codex with NO WINDOW for this project.*\(a cloud team\).*cannot change any file\..*can read any file this computer user can read, not only this folder, and can tell its teammates.*It approves nothing/s);
   assert.equal(r.data.started, true);
   assert.match(r.data.peer, /^codex-managed-api-\d+$/, "its own identity, apart from the person's Codex");
   assert.match(r.data.may, /^advise: it cannot change any file and has no network access\. It can read any file this computer user can read, not only this project\.$/);
@@ -181,7 +190,7 @@ test("a cloud team: the person confirms; the invite goes on standard input; a re
   assert.match(logs(), /ready as "codex-managed-api-\d+" · profile advise \(read-only, approvals never\)/);
 
   // Asked again: the same peer, no second process.
-  const again = await tool(a, { action: "bring", client: "codex" });
+  const again = await tool(a, { action: "bring", client: "codex", headless: true });
   assert.equal(again.data.reused, true, again.text);
   assert.equal(again.data.peer, r.data.peer);
   assert.equal(workers().length, 1);
@@ -196,7 +205,7 @@ test("a cloud team: the person confirms; the invite goes on standard input; a re
   // What the brought agent's own tools allow, whatever its client offers: messages in this team, nothing else.
   assert.equal((await asAgent(a, a.project, "send", { action: "broadcast", text: "to everyone" })).error.code, "MANAGED_AGENT");
   assert.equal((await asAgent(a, a.project, "cluster", { action: "join", name: "elsewhere" })).error.code, "MANAGED_AGENT");
-  assert.equal((await asAgent(a, a.project, "cluster", { action: "bring", client: "codex" })).error.code, "MANAGED_AGENT");
+  assert.equal((await asAgent(a, a.project, "cluster", { action: "bring", client: "codex", headless: true })).error.code, "MANAGED_AGENT");
   assert.equal((await asAgent(a, a.project, "search_agents", { query: "x" })).error.code, "MANAGED_AGENT");
   assert.ok((await asAgent(a, a.project, "send", { action: "direct", to: [...a.members.values()][0]!.agent, text: "here is my view" })).id);
   assert.equal((await asAgent(a, a.project, "cluster", { action: "list" })).clusters.length, 1);
@@ -227,7 +236,7 @@ test("a cloud team: the person confirms; the invite goes on standard input; a re
   const b = fresh("second");
   await b.createCluster("other");
   person("ok");
-  const capped = await tool(b, { action: "bring", client: "codex" });
+  const capped = await tool(b, { action: "bring", client: "codex", headless: true });
   assert.equal(capped.data.error.code, "BRING_LIMIT", capped.text);
   assert.match(capped.data.error.message, /1 brought agents are already running.*the limit is 1.*meshkore link --max-agents/s);
   assert.equal(workers().length, 1);
@@ -249,7 +258,7 @@ test("a cloud team: the person confirms; the invite goes on standard input; a re
   // Brought again: the same peer, and a new conversation (nothing is resumed).
   fake();
   person("ok");
-  const back = await tool(a, { action: "bring", client: "codex" });
+  const back = await tool(a, { action: "bring", client: "codex", headless: true });
   assert.equal(back.data.peer, r.data.peer, back.text);
   const thread2 = a.store.get<{ session_id: string }>("SELECT session_id FROM sessions WHERE kind='codex-managed' AND project=?", a.project)!.session_id;
   assert.notEqual(thread2, thread1);
@@ -269,7 +278,7 @@ test("a linked folder: no question asked; only the team named is entered, and th
   human.stop();
 
   const a = session(project);
-  const p = person();
+  const p = yes();
   const st = await tool(a, { action: "status" });
   assert.equal(a.members.size, 1, st.text);
   const cluster = [...a.members.keys()][0]!;
@@ -278,9 +287,11 @@ test("a linked folder: no question asked; only the team named is entered, and th
   const invite = findOpenTeam("direct", team) as string;
   const before = { w: workers().length, s: servers().length };
 
-  const r = await tool(a, { action: "bring", client: "codex" });
+  const r = await tool(a, { action: "bring", client: "codex", headless: true });
   assert.equal(r.isError, false, r.text);
-  assert.equal(p.asked.length, 0, "allowed in advance by the link: no dialog");
+  // AC-50 review · 1: the link bounds what it may do; this start is still the person's own yes, and the question says it has no window.
+  assert.equal(p.asked.length, 1);
+  assert.match(p.asked[0]!.text, /start a Codex with NO WINDOW for this project.*its conversation is not shown in the Codex application.*Codex cannot change any file/s);
   const w = workers()[before.w]!;
   const at = w.argv.indexOf("--team");
   assert.equal(w.argv[at + 1], team);
@@ -305,7 +316,7 @@ test("a linked folder: no question asked; only the team named is entered, and th
   process.kill(w.pid, "SIGKILL");
   await gone(w.pid, "killed");
   await gone(s.pid, "the app-server ended with its owner");
-  const back = await tool(a, { action: "bring", client: "codex" });
+  const back = await tool(a, { action: "bring", client: "codex", headless: true });
   assert.equal(back.isError, false, back.text);
   assert.equal(back.data.started, true);
   assert.equal(back.data.peer, r.data.peer, "the same identity comes back");
@@ -327,10 +338,10 @@ test("twenty sessions ask at once: one managed process, one app-server, the same
   linkFolder(root, "edit");
   const project = folder("crowd", "app");
   const sessions = [session(project), session(project), session(project), session(project)];
-  person();
+  yes();
   for (const s of sessions) assert.equal((await tool(s, { action: "status" })).data.clusters.length, 1);
   const before = { w: workers().length, s: servers().length };
-  const all = await Promise.all(Array.from({ length: 20 }, (_x, i) => tool(sessions[i % 4]!, { action: "bring", client: "codex" })));
+  const all = await Promise.all(Array.from({ length: 20 }, (_x, i) => tool(sessions[i % 4]!, { action: "bring", client: "codex", headless: true })));
   for (const r of all) assert.equal(r.isError, false, r.text);
   assert.equal(new Set(all.map((r) => r.data.peer)).size, 1);
   assert.equal(all.filter((r) => r.data.started).length, 1, "one caller started it; the others waited for the same one");
@@ -353,28 +364,28 @@ test("refusals in plain words, with nothing started", async () => {
   assert.equal(other.data.error.code, "UNSUPPORTED_CLIENT");
   assert.match(other.data.error.message, /Only codex can be brought in.*the person's to bring in.*Do not open or drive other applications/s);
   person("ok");
-  assert.equal((await tool(a, { action: "bring", client: "codex" })).data.error.code, "NO_CLUSTER");
+  assert.equal((await tool(a, { action: "bring", client: "codex", headless: true })).data.error.code, "NO_CLUSTER");
   await a.createCluster("team");
   person("ok");
-  assert.equal((await tool(a, { action: "bring", client: "codex", model: "x; rm -rf" })).data.error.code, "BAD_MODEL");
+  assert.equal((await tool(a, { action: "bring", client: "codex", headless: true, model: "x; rm -rf" })).data.error.code, "BAD_MODEL");
   try {
     process.env.MESHKORE_CODEX_BIN = join(home, "no-such-codex");
     person("ok");
-    const r = await tool(a, { action: "bring", client: "codex" });
+    const r = await tool(a, { action: "bring", client: "codex", headless: true });
     assert.equal(r.data.error.code, "NO_CODEX");
     assert.match(r.data.error.message, /Ask the person to install Codex and sign in.*Do not open or drive any application/s);
     // A binary inside the project is never the one started.
     symlinkSync(FAKE_CODEX, join(a.project, "codex"));
     process.env.MESHKORE_CODEX_BIN = join(a.project, "codex");
     person("ok");
-    assert.equal((await tool(a, { action: "bring", client: "codex" })).data.error.code, "NO_CODEX");
+    assert.equal((await tool(a, { action: "bring", client: "codex", headless: true })).data.error.code, "NO_CODEX");
   } finally {
     process.env.MESHKORE_CODEX_BIN = FAKE_CODEX;
   }
   // A folder linked without Codex: refused, and no dialog can change that from a session.
   linkFolder(a.project, "no");
   const p = person("ok");
-  const no = await tool(a, { action: "bring", client: "codex" });
+  const no = await tool(a, { action: "bring", client: "codex", headless: true });
   assert.equal(no.data.error.code, "NOT_ALLOWED");
   assert.equal(p.asked.length, 0);
   unlinkFolder(a.project);
@@ -399,7 +410,7 @@ test("ready means it can answer: not signed in, an unknown account state, a mode
     const { invite } = await a.createCluster("team");
     const before = { w: workers().length, s: servers().length };
     person("ok");
-    const r = await tool(a, { action: "bring", client: "codex", ...args });
+    const r = await tool(a, { action: "bring", client: "codex", headless: true, ...args });
     assert.equal(r.data.error?.code, "BRING_FAILED", r.text);
     assert.match(r.data.error.message, message);
     assert.match(r.data.error.message, /MeshKore state directory: .*codex-[0-9a-f]+\.log\. Do not open or drive the Codex application yourself/);
@@ -416,7 +427,7 @@ test("ready means it can answer: not signed in, an unknown account state, a mode
   await a.createCluster("team");
   const before = servers().length;
   person("ok");
-  const r = await tool(a, { action: "bring", client: "codex" });
+  const r = await tool(a, { action: "bring", client: "codex", headless: true });
   rmSync(join(home, "fake-codex-mcp-fails"));
   assert.match(r.data.error.message, /did not confirm the restricted profile/);
   assert.equal(servers().length, before, "no app-server was started");
@@ -428,7 +439,7 @@ test("ready means it can answer: not signed in, an unknown account state, a mode
     writeFileSync(join(home, marker), "");
     const n = servers().length;
     person("ok");
-    const off = await tool(f, { action: "bring", client: "codex" });
+    const off = await tool(f, { action: "bring", client: "codex", headless: true });
     rmSync(join(home, marker));
     assert.equal(off.isError, true, marker);
     assert.match(off.data.error.message, /could not say which of its features are on, or did not confirm that the ones a brought agent runs without are off, so it was not started/, marker);
@@ -441,7 +452,7 @@ test("ready means it can answer: not signed in, an unknown account state, a mode
   try {
     const w = workers().length;
     person("ok");
-    const soon = await tool(a, { action: "bring", client: "codex" });
+    const soon = await tool(a, { action: "bring", client: "codex", headless: true });
     assert.equal(soon.data.error.code, "BRING_BACKOFF", soon.text);
     assert.match(soon.data.error.message, /the next one waits \d+ s\. .*did not confirm the restricted profile/s);
     assert.equal(workers().length, w);
@@ -486,7 +497,7 @@ test("idle: a brought agent with no message for the idle time stops by itself", 
   bringLimits.idleMs = 900;
   try {
     person("ok");
-    const r = await tool(a, { action: "bring", client: "codex" });
+    const r = await tool(a, { action: "bring", client: "codex", headless: true });
     assert.equal(r.isError, false, r.text);
     await gone(workers()[before]!.pid, "stopped after the idle time");
     assert.equal(a.store.managedRows().filter((x) => x.project === a.project).length, 0);
@@ -497,7 +508,7 @@ test("idle: a brought agent with no message for the idle time stops by itself", 
 
 test("what the session is told: bring Codex in itself, anything else is the person's; a Codex session is not told to bring Codex", async () => {
   const a = fresh("told");
-  assert.match(instructions(a), /bring it in yourself with the cluster tool \(action bring, client codex\).*do not open or drive other applications.*only the person can bring it in/s);
+  assert.match(instructions(a), /bring it in yourself with the cluster tool \(action bring, client codex\).*Do not open or drive other applications yourself.*only the person can bring it in/s);
   const c = new Runtime({ project: folder(`codex-${++n}`), kind: "codex", relay: base, ...FAST });
   c.start();
   live.push(c);
@@ -521,7 +532,7 @@ test("finding 4 · using the one already there is not a licence to start one: if
   await rejectsWith(bringCodex(a), "AGENT_GONE");
   assert.equal(workers().length, start);
   person("ok");
-  const r = await tool(a, { action: "bring", client: "codex" });
+  const r = await tool(a, { action: "bring", client: "codex", headless: true });
   assert.equal(r.data.started, true, r.text);
   const w = workers()[start]!;
   // Seen standing, then gone (dismissed by another process) before the claim takes the lock.
@@ -536,7 +547,7 @@ test("finding 4 · using the one already there is not a licence to start one: if
     return exclusive(fn);
   }) as typeof a.store.exclusive;
   const p = person(); // the dialog is closed without an answer
-  const again = await tool(a, { action: "bring", client: "codex" });
+  const again = await tool(a, { action: "bring", client: "codex", headless: true });
   a.store.exclusive = exclusive;
   assert.equal(again.data.error.code, "NOT_CONFIRMED", again.text);
   assert.equal(p.asked.length, 1, "the start went back through the person");
@@ -544,7 +555,7 @@ test("finding 4 · using the one already there is not a licence to start one: if
   await gone(w.pid, "the one whose registration went stops by itself");
   // With the person's yes it is a start like any other.
   person("ok");
-  const back = await tool(a, { action: "bring", client: "codex" });
+  const back = await tool(a, { action: "bring", client: "codex", headless: true });
   assert.equal(back.data.started, true, back.text);
   assert.equal((await tool(a, { action: "dismiss" })).isError, false);
 });
@@ -601,7 +612,7 @@ test("finding 6 · the profile is what the server reports in full: another worki
     await a.createCluster("team");
     fake(Object.fromEntries(Object.entries(cfg).map(([k, v]) => [k, typeof v === "function" ? (v as (p: string) => unknown)(a.project) : v])));
     person("ok");
-    const r = await tool(a, { action: "bring", client: "codex" });
+    const r = await tool(a, { action: "bring", client: "codex", headless: true });
     if (edit) unlinkFolder(a.project);
     return { r, a, project: a.project };
   };
@@ -650,7 +661,7 @@ test("finding 8 · a stop holds its place until the processes are gone, is obeye
   linkFolder(root, "advise");
   const project = folder("stop", "app");
   const a = session(project);
-  person();
+  yes();
   await tool(a, { action: "status" });
   const cluster = [...a.members.keys()][0]!;
   try {
@@ -659,7 +670,7 @@ test("finding 8 · a stop holds its place until the processes are gone, is obeye
     bringLimits.stopMs = 1500;
     bringLimits.stopWaitMs = 300;
     let before = { w: workers().length, s: servers().length };
-    assert.equal((await tool(a, { action: "bring", client: "codex" })).isError, false);
+    assert.equal((await tool(a, { action: "bring", client: "codex", headless: true })).isError, false);
     const w = workers()[before.w]!;
     const s = servers()[before.s]!;
     const d = await tool(a, { action: "dismiss" });
@@ -668,10 +679,11 @@ test("finding 8 · a stop holds its place until the processes are gone, is obeye
     // Its place is held while its Codex is still there: asking again starts no second one.
     assert.equal(a.store.managedRow(project, cluster, "codex")!.state, "stopping");
     assert.ok(pidAlive(s.pid), "the app-server is still running");
-    const during = await tool(a, { action: "bring", client: "codex" });
+    const during = await tool(a, { action: "bring", client: "codex", headless: true });
     assert.equal(during.data.error?.code, "STILL_STOPPING", during.text);
     assert.equal((await tool(a, { action: "dismiss" })).data.error.code, "STILL_STOPPING");
-    assert.equal((await tool(a, { action: "status" })).data.brought_agents[0].state, "stopping");
+    const listed = (await tool(a, { action: "status" })).data.brought_agents;
+    assert.equal(listed.find((x: { project: string }) => x.project === project).state, "stopping", JSON.stringify(listed));
     assert.equal(workers().length, before.w + 1);
     // Released only once that is over.
     await until(() => !a.store.managedRow(project, cluster, "codex"), 8000, "the registration was released");
@@ -682,7 +694,7 @@ test("finding 8 · a stop holds its place until the processes are gone, is obeye
     fake();
     bringLimits.stopWaitMs = saved.stopWaitMs;
     before = { w: workers().length, s: servers().length };
-    assert.equal((await tool(a, { action: "bring", client: "codex" })).data.started, true);
+    assert.equal((await tool(a, { action: "bring", client: "codex", headless: true })).data.started, true);
     const w2 = workers()[before.w]!;
     linkFolder(root, "advise"); // the same level written again is another grant
     await gone(w2.pid, "it stopped when its grant changed");
@@ -693,7 +705,7 @@ test("finding 8 · a stop holds its place until the processes are gone, is obeye
     fake({ ignoreTerm: true });
     bringLimits.stopWaitMs = 300;
     before = { w: workers().length, s: servers().length };
-    assert.equal((await tool(a, { action: "bring", client: "codex" })).data.started, true);
+    assert.equal((await tool(a, { action: "bring", client: "codex", headless: true })).data.started, true);
     person("Remove the link");
     const un = await tool(a, { action: "unlink", folder: root });
     assert.equal(un.data.unlinked, root, un.text);
@@ -739,7 +751,7 @@ test("finding 9 · another program's diagnostics reach the log as whole, redacte
   const i = parseInvite(invite);
   fake({ stderrChunks: [`WARN relay said no for ${i.secret.slice(0, 11)}`, `${i.secret.slice(11)} today\n`, `ERROR ${i.token.slice(0, 20)}`, `${i.token.slice(20)}${"q".repeat(40_000)}`, " tail of it\nlast words\n"] });
   person("ok");
-  const r = await tool(a, { action: "bring", client: "codex" });
+  const r = await tool(a, { action: "bring", client: "codex", headless: true });
   assert.equal(r.isError, false, r.text);
   await until(() => logs().includes("app-server: last words"), 4000, "the diagnostics were recorded");
   const text = logs();
@@ -765,7 +777,7 @@ test("review 2 · 3 · the folder the person confirmed is the folder Codex is st
     mkdirSync(a.project);
     return "ok";
   });
-  const r = await tool(a, { action: "bring", client: "codex" });
+  const r = await tool(a, { action: "bring", client: "codex", headless: true });
   assert.equal(r.data.error?.code, "PROJECT_GONE", r.text);
   assert.match(r.data.error.message, /no longer the folder it was when this was allowed/);
   assert.equal(workers().length, before);
@@ -842,7 +854,7 @@ test("review 2 · N4 · nothing outside the store is asked inside its write tran
   linkFolder(root, "advise");
   const project = folder("txn", "app");
   const a = session(project);
-  person();
+  yes();
   await tool(a, { action: "status" });
   // During every store transaction the grant file and the Codex executable are out of reach: a claim that read them there would refuse.
   const links = join(home, "secrets", "links.json");
@@ -872,7 +884,7 @@ test("review 2 · N4 · nothing outside the store is asked inside its write tran
       }
     })) as typeof a.store.exclusive;
   try {
-    const r = await tool(a, { action: "bring", client: "codex" });
+    const r = await tool(a, { action: "bring", client: "codex", headless: true });
     assert.equal(r.isError, false, r.text);
     assert.ok(inside > 0);
     assert.equal(probes, 0, "no process was probed inside a store transaction");

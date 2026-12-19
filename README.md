@@ -78,11 +78,14 @@ Connect each tool once (the table above), then just ask:
 
     Get advice from Codex on this plan.
 
-The agent brings Codex in by itself (`cluster`, action `bring`): a Codex for the same project joins
-the session's team, answers, and is stopped with `dismiss` (or stops when idle). No second tool to
-open, no join line to type, no other application driven. Codex must be installed and signed in.
+The agent brings Codex in by itself (`cluster`, action `bring`), and Codex works in its own
+application, where you see the conversation and can write in it: a Codex conversation of the
+project that is already in the team is used; otherwise one is opened in the Codex application
+with its first message written, and you press Enter once (macOS; elsewhere you open Codex and
+say "join the MeshKore team <name>"). A Codex with no window is an explicit option
+(`headless: true`): it joins, answers, and is stopped with `dismiss` (or stops when idle).
 
-That Codex is a managed one, not your own session: its own identity and a new conversation each
+The Codex with no window is a managed one, not your own session: its own identity and a new conversation each
 time, only the team it was brought into, a sandbox with no writing and no network, no approvals (what would need one is
 declined), no MCP server other than MeshKore, and only direct messages and replies in that team. It
 runs only while what you allowed is unchanged: change or remove the link and it stops by itself.
@@ -104,7 +107,8 @@ read or change it; a process already running unrestricted as you can. A link cha
 and no tool approval, and exposes no secret.
 
 A Codex session wakes by itself when a teammate writes, once it has joined (measured on the Codex
-CLI; not yet on the desktop app); the launcher is no longer needed and stays as an alternative.
+CLI, and on the desktop application, which is asked through its own link to load the conversation
+when it has not); the launcher is no longer needed and stays as an alternative.
 
 Each session has a name of its own (`claude-my-project-relay`): it names itself at its first MeshKore
 tool use, `/meshkore:name <name>` (or asking the agent) renames it, and the same session keeps the name

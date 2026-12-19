@@ -17,6 +17,7 @@ import { RuntimeError, type Runtime } from "../runtime/runtime.js";
 import { STATUSES, type Priority, type Reference } from "../protocol/envelope.js";
 import { parseThreadId } from "../adapters/codex-queue.js";
 import { BRINGABLE, dismissCodex, managedList } from "../adapters/codex-bring.js";
+import { pendingOpenTeam, takePendingJoin } from "../adapters/codex-visible.js";
 import { bringIn, ensureTeam, firstConnection, leftTeam, linkByDialog, linkState, unlinkByDialog } from "./linking.js";
 
 export interface LocalTool {
@@ -44,7 +45,7 @@ const cluster: LocalTool = {
     "Private clusters (teams). List, status or members (one line per online peer: handle, client / project, session name, role, status and task; `detail: true` adds the full records). reconnect: take the cluster back after its link shows `replaced` (another process used this identity) — only when the person asks. " +
     "On this computer (transport direct or local) a team is open to the same user by its name: create with a name joins it if it exists, and join with just `name` enters it — no dialog, nothing to copy. " +
     "A cloud team (the default transport) and a protected local team need the invite, entered in a local dialog (join without `name`). Never paste or request an invite in chat. " +
-    "bring (client codex): bring Codex on this computer into this team for this project; returns its handle once it can answer (reused if running). It runs restricted and approves nothing; a local dialog may ask the person. dismiss: stop it. Never drive another application for this. " +
+    "bring (client codex): Codex joins this team for this project in its application, visible to the person (reused if there; else the person presses Enter there once). headless: a restricted windowless one (a dialog may ask); dismiss stops it. Never drive an app. " +
     "link / unlink: the person's own grant, made in a local dialog; only when the person asks.",
   inputSchema: {
     type: "object",
@@ -64,7 +65,8 @@ const cluster: LocalTool = {
       thread: { type: "string", description: `create/join. ${THREAD_PARAM}` },
       detail: { type: "boolean", description: "members: also return each peer's full record" },
       client: { type: "string", enum: [...BRINGABLE], description: "bring" },
-      model: { type: "string", description: "bring: a model of the person's Codex account" },
+      model: { type: "string", description: "bring, headless" },
+      headless: { type: "boolean", description: "bring" },
       handle: { type: "string", description: "dismiss: its handle" },
       folder: { type: "string", description: "link/unlink (default: this project)" },
     },
@@ -94,7 +96,7 @@ const cluster: LocalTool = {
         const first = await firstConnection(rt);
         const joined = await ensureTeam(rt);
         // The team first (refused before any question when there is none), then the person's grant, then the start.
-        return noted(await bringIn(rt, { cluster: str(a.cluster), model: str(a.model) }), joined, first);
+        return noted(await bringIn(rt, { cluster: str(a.cluster), model: str(a.model), headless: a.headless === true }), joined, first);
       }
       case "dismiss":
         return dismissCodex(rt, { cluster: str(a.cluster), handle: str(a.handle) });
@@ -132,6 +134,14 @@ const cluster: LocalTool = {
           const t = str(a.transport);
           const r = await rt.joinOpenTeam(byName, str(a.agent_name), t === "local" ? "daemon" : t === "direct" ? "direct" : undefined);
           return bind(noted({ ...r, link: await rt.connectionState(r.cluster) }, first));
+        }
+        // A Codex session a session of this same project asked for: the team is the one recorded for the project in
+        // this user's store. An open team of this computer is entered; any other still needs the person's invite.
+        const asked = rt.kind === "codex" && !rt.only ? takePendingJoin(rt.store, rt.project) : null;
+        const open = asked ? pendingOpenTeam(asked) : null;
+        if (open) {
+          const r = await rt.openTeam(open.team, str(a.agent_name), open.mode, false);
+          return bind(noted({ ...r, link: await rt.connectionState(r.cluster) }, first, "This is the team a session of this project asked Codex into."));
         }
         const r = rt.join(await localInvite(), str(a.agent_name), { relay: str(a.relay) });
         return bind(noted({ ...r, link: await rt.connectionState(r.cluster) }, first));

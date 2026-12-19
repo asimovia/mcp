@@ -10,8 +10,9 @@ export const RULE =
 
 /** A peer that is not in the team: Codex on this computer the session brings in itself; anything else is the person's. */
 export const BRING_IN =
-  "A peer you need that is not in the team. Codex on this computer: bring it in yourself with the cluster tool (action bring, client codex), then ask it with send " +
-  "(where the person has not allowed it in advance, a local dialog asks them: wait for it); do not open or drive other applications. Any other client, or another computer: only the person can bring it in (on this computer they say " +
+  "A peer you need that is not in the team. Codex on this computer: bring it in yourself with the cluster tool (action bring, client codex), then ask it with send. " +
+  "Codex works in its own application, where the person sees the conversation: a Codex of this project already in the team is used, otherwise a conversation is opened there and the person presses Enter once (tell them, and wait for it in the roster). " +
+  "A Codex with no window is only for when the person asks for one (headless: true; a local dialog may ask them). Do not open or drive other applications yourself. Any other client, or another computer: only the person can bring it in (on this computer they say " +
   "\"join the MeshKore team <team name>\" in that tool; a cloud team's invite moves between the local dialogs, never through chat).";
 
 /** In no team, inside a linked folder: no join step exists for this session. */
@@ -58,6 +59,9 @@ export function instructions(rt: Runtime): string {
   lines.push(RULE);
   // A Codex session asks nobody to bring Codex in.
   if (rt.kind !== "codex") lines.push(BRING_IN);
+  // A Codex conversation a session of its project opened: the team is found from this computer's own record.
+  if (rt.kind === "codex" && !rt.members.size)
+    lines.push("Asked to join this project's MeshKore team: call cluster with action join and nothing else. If a session of this project asked for Codex, that joins its team; otherwise the invite dialog opens for the person.");
   // Codex without the launcher: woken through its queue once the thread id is known.
   if (rt.kind === "codex" && rt.waker?.announces)
     lines.push("Codex: to be woken when a peer writes, pass `thread` (the value of $CODEX_THREAD_ID, read with the shell tool) when you create or join a team, unless status already shows wake: queue.");

@@ -10,6 +10,21 @@
  * peer's text never goes through it: it stays in the inbox and reaches the
  * model in the usual frame, which marks it as a teammate's untrusted text.
  *
+ * A session hosted by the desktop application: the application runs the conversation in a server
+ * of its own, and a conversation it has not loaded leaves a queued message waiting for ever. So
+ * when the notice was queued and the session does not take it within a short wait, the
+ * application is asked to load the conversation, through its own links, in the background:
+ * first the one that loads it without showing it, then the one that opens it. Rules:
+ * - Only for a session whose Codex binary is the desktop application's own (seen in this
+ *   process's ancestors). Never for a Codex in a terminal.
+ * - Only with a thread id the client itself attached to a tool call of this session
+ *   (`_meta.threadId`), which is a UUID. Never one an agent passed, one inherited from the
+ *   environment, or one stored earlier; never anything from a peer.
+ * - At most one link of each kind per notice, and one notice at a time. Once the application has
+ *   answered only to the second kind, later notices use that one alone. When it answers to
+ *   neither, no link is opened for a growing time.
+ * - macOS only for now: on other systems the notice is queued and no link is opened.
+ *
  * The thread id comes from the client (`_meta.threadId` of each tool call,
  * measured on 0.154; `CODEX_THREAD_ID` in the environment if a client sets
  * it), else from the agent (`thread` in `cluster` create/join or `status`
@@ -20,6 +35,9 @@ import { spawn, spawnSync } from "node:child_process";
 import { accessSync, constants, readlinkSync, realpathSync, statSync } from "node:fs";
 import { basename, delimiter, isAbsolute, join, sep } from "node:path";
 import { under } from "../runtime/links.js";
+import { CODEX_APP_BINARIES, canOpenLinks, hostApp, openInBackground, threadLink } from "./codex-app.js";
+import { appThreadKey } from "../store/db.js";
+import { canonicalDir } from "../runtime/links.js";
 import { log } from "../log.js";
 import { NAME, ancestors, type Runtime, type WakeBatch, type Waker } from "../runtime/runtime.js";
 
@@ -53,10 +71,7 @@ export function queueNotice(peers: string[], count: number): string | null {
     : `MeshKore: new message from ${who}. Read it with the MeshKore inbox tool and answer with send (action reply).`;
 }
 
-/** Where the Codex desktop app keeps its own binary, per platform. Only locations that were observed. */
-export const CODEX_APP_BINARIES: Partial<Record<NodeJS.Platform, string[]>> = {
-  darwin: ["/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"],
-};
+export { CODEX_APP_BINARIES };
 
 const runnable = (p: string): boolean => {
   try {
@@ -77,7 +92,7 @@ function onPath(name: string, env: NodeJS.ProcessEnv, skip?: (dir: string) => bo
 }
 
 /** The Codex binary this server descends from, when it does: the same version and home as the session. */
-function ancestorCodex(): string | null {
+export function ancestorCodex(): string | null {
   if (process.platform !== "darwin" && process.platform !== "linux") return null;
   for (const pid of ancestors(process.pid, 6)) {
     let exe = "";
@@ -166,6 +181,51 @@ const KNOWN: Record<Source, string> = {
   stored: "stored by an earlier process of this membership; confirmed at the first tool call",
 };
 
+/** Timings of the links to the application. Changed only by tests. */
+export const appWake = {
+  /**
+   * How long the session is given to take a queued notice before the application is asked, and
+   * between the two links. Measured on the desktop application: a loaded conversation starts
+   * the turn within 1 to 3 s of the queue command and of the link, and one that is not loaded
+   * starts none at all; the rest is the model's time to make its first tool call.
+   */
+  waitMs: 6000,
+  /** The pause, after the first, second, … notice in a row that no link got taken. */
+  backoffMs: [60_000, 300_000, 1_800_000],
+};
+
+export { appThreadKey };
+
+/** A conversation in the application, bound to the membership that holds it: its identity and its project, as the system spells it. */
+export interface AppThread {
+  thread: string;
+  did: string;
+  project: string;
+}
+
+/** The binding stored for a handle, if it is whole. */
+export function readAppThread(raw: string | undefined): AppThread | null {
+  if (!raw) return null;
+  try {
+    const j = JSON.parse(raw) as Partial<AppThread>;
+    const thread = parseThreadId(j.thread);
+    return thread && typeof j.did === "string" && j.did && typeof j.project === "string" && isAbsolute(j.project) ? { thread, did: j.did, project: j.project } : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The executables of this process's ancestors, nearest first (macOS; elsewhere none). */
+export function ancestorExes(): string[] {
+  if (process.platform !== "darwin") return [];
+  const out: string[] = [];
+  for (const pid of ancestors(process.pid, 12)) {
+    const exe = (spawnSync("ps", ["-o", "comm=", "-p", String(pid)], { encoding: "utf8" }).stdout || "").trim();
+    if (exe) out.push(exe);
+  }
+  return out;
+}
+
 export class CodexQueueWaker implements Waker {
   name = "codex queue";
   announces = true;
@@ -180,9 +240,30 @@ export class CodexQueueWaker implements Waker {
   /** What each membership has stored, so the row is written only when it changes. */
   private stored = new Map<string, string>();
   private timeoutMs: number;
+  /** The thread id the client attached to a tool call of this session, and when it last did. */
+  private metaThread: string | null = null;
+  private metaAt = 0;
+  /** The application that hosts this session (its bundle), or null: looked up once. */
+  private host: string | null | undefined;
+  private hostOf: () => string | null;
+  /** The follow-up of the notice in hand; a new notice or a stop ends it. */
+  private follow: { timer: NodeJS.Timeout | null } | null = null;
+  /** Which link the application answered to last; notices in a row no link got taken; no link before this time. */
+  private prefer: "wake" | "thread" = "wake";
+  private misses = 0;
+  private quietUntil = 0;
+  /** Every link opened, for `status` and tests. */
+  links: { kind: "wake" | "thread"; at: number }[] = [];
 
-  constructor(private rt: Runtime, o: { timeoutMs?: number } = {}) {
+  constructor(private rt: Runtime, o: { timeoutMs?: number; host?: () => string | null } = {}) {
     this.timeoutMs = o.timeoutMs ?? 20_000;
+    this.hostOf = o.host ?? ((): string | null => hostApp(ancestorExes()));
+  }
+
+  /** The desktop application that hosts this session, or null (a terminal Codex, another system). */
+  app(): string | null {
+    if (this.host === undefined) this.host = this.hostOf();
+    return this.host;
   }
 
   /** At start: the client's environment if it carries the id, else what this membership stored. */
@@ -200,12 +281,17 @@ export class CodexQueueWaker implements Waker {
     }
     const id = parseThreadId(latest?.session_id);
     if (id) this.setThread(id, "stored");
+    else this.persist();
   }
 
   /** The `_meta` of a tool call: a Codex client names its thread there. */
   observe(meta: unknown): void {
     const id = threadFromMeta(meta);
-    if (id) this.setThread(id, "client");
+    if (!id) return;
+    this.metaThread = id;
+    this.metaAt = Date.now();
+    this.setThread(id, "client");
+    this.persist();
   }
 
   /** A different id replaces the current one, unless it comes from a weaker source than the current. */
@@ -230,8 +316,20 @@ export class CodexQueueWaker implements Waker {
   /** Keep the id with each membership of this session, so the next process of the same thread has it. */
   persist(): void {
     const id = this.thread;
-    if (!id) return;
+    const hosted = !!this.app();
+    const project = canonicalDir(this.rt.project);
     for (const m of this.rt.members.values()) {
+      // Hosted by the application, and named by the client itself: the conversation can be opened there again,
+      // by this identity in this project only. A session that is not hosted by the application and holds the
+      // handle removes what was recorded for it. (Hosted, and the client has not named the thread yet: left as it is.)
+      const shown = !hosted ? "" : id && this.metaThread === id && project ? JSON.stringify({ thread: id, did: m.row.did, project } satisfies AppThread) : null;
+      const mark = `app|${m.cluster}|${m.agent}`;
+      if (shown !== null && this.stored.get(mark) !== shown) {
+        const k = appThreadKey(m.cluster, m.agent);
+        if (shown || this.rt.store.kv(k) !== undefined) this.rt.store.setKv(k, shown || null);
+        this.stored.set(mark, shown);
+      }
+      if (!id) continue;
       const key = `${m.cluster}|${m.agent}`;
       if (this.stored.get(key) === id) continue;
       this.rt.store.run(
@@ -260,7 +358,8 @@ export class CodexQueueWaker implements Waker {
     if (!this.thread) return "next turn (no Codex thread id yet: pass thread, the value of $CODEX_THREAD_ID, to cluster create/join or status set)";
     const bin = this.binary();
     if (!bin.path) return `next turn (${bin.via})`;
-    return `queue (codex queue · thread ${this.thread.slice(0, 8)}, ${KNOWN[this.source ?? "stored"]} · binary from ${bin.via})${failed}`;
+    const app = this.linkable(this.thread) ? " · in the Codex application: it is asked to load this conversation when a notice is not taken" : "";
+    return `queue (codex queue · thread ${this.thread.slice(0, 8)}, ${KNOWN[this.source ?? "stored"]} · binary from ${bin.via})${app}${failed}`;
   }
 
   async deliver(batch: WakeBatch): Promise<boolean> {
@@ -273,10 +372,78 @@ export class CodexQueueWaker implements Waker {
     if (r.ok) {
       this.lastError = null;
       this.lastOutput = r.out;
+      this.followUp(thread, batch.items);
       return true;
     }
     this.lastError = r.why;
     log("warn", "codex queue did not take the notice; the message waits for the next turn", { why: r.why });
     return false;
+  }
+
+  /** Whether the application may be asked to load `thread`: it hosts this session, and the client itself named that thread. */
+  private linkable(thread: string): boolean {
+    return canOpenLinks() && this.metaThread === thread && !!this.app();
+  }
+
+  /** The session took the notice: it made a tool call since, or one of the announced messages was read (or is gone). */
+  private taken(since: number, items: WakeBatch["items"]): boolean {
+    if (this.metaAt > since) return true;
+    try {
+      return items.some((i) => {
+        const r = this.rt.store.inboxRow(i.cluster, i.agent, i.id);
+        return !r || r.surfaced_at !== null;
+      });
+    } catch {
+      return true; // the store is closed: this process is ending
+    }
+  }
+
+  /** After a queued notice: wait, and ask the application to load the conversation if the session has not taken it. */
+  private followUp(thread: string, items: WakeBatch["items"]): void {
+    this.endFollowUp();
+    const app = this.app();
+    if (!app || !this.linkable(thread)) return;
+    const since = Date.now();
+    if (since < this.quietUntil) return;
+    const kinds: ("wake" | "thread")[] = this.prefer === "thread" ? ["thread"] : ["wake", "thread"];
+    const mine: { timer: NodeJS.Timeout | null } = { timer: null };
+    this.follow = mine;
+    let opened: "wake" | "thread" | null = null;
+    const step = (): void => {
+      mine.timer = setTimeout(() => {
+        mine.timer = null;
+        if (this.follow !== mine || this.thread !== thread) return;
+        if (this.taken(since, items)) {
+          // Taken after a link: that link is the one this application answers to.
+          if (opened) this.prefer = opened;
+          this.misses = 0;
+          this.follow = null;
+          return;
+        }
+        const kind = kinds.shift();
+        const url = kind ? threadLink(kind, thread) : null;
+        if (!kind || !url) {
+          // Neither link got the notice taken: the application is left alone for a while.
+          this.quietUntil = Date.now() + (appWake.backoffMs[Math.min(this.misses, appWake.backoffMs.length - 1)] as number);
+          this.misses++;
+          this.follow = null;
+          log("warn", "the Codex application did not load the conversation; the notice stays queued", { links: opened ? "opened" : "none" });
+          return;
+        }
+        opened = kind;
+        this.links.push({ kind, at: Date.now() });
+        void openInBackground(url, app).then(() => {
+          if (this.follow === mine) step();
+        });
+      }, appWake.waitMs);
+      mine.timer.unref?.();
+    };
+    step();
+  }
+
+  /** Nothing more is opened for the notice in hand. */
+  endFollowUp(): void {
+    if (this.follow?.timer) clearTimeout(this.follow.timer);
+    this.follow = null;
   }
 }

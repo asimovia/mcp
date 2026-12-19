@@ -29,13 +29,49 @@ Just ask — the agent brings Codex in:
 
     Get advice from Codex on this plan.
 
-The session calls `cluster` with action `bring` (or run `/meshkore:bring`). A Codex for this project
-joins this session's team and the tool returns its handle once it can really answer (signed in,
-model accepted, conversation open); the session asks it with `send` and stops it with action
-`dismiss`. Codex must be installed and signed in (`codex login`): if it is not, the agent tells you
-and does not open or drive the Codex application.
+The session calls `cluster` with action `bring` (or run `/meshkore:bring`). Codex works **in its
+own application, where you see it**: the conversation is there, you can write in it, and it reacts
+to a teammate's message without you typing.
 
-The Codex brought in is a managed one, apart from your own Codex sessions:
+- A Codex conversation of this project that is already in the team is the one used: nothing is
+  started. One that was in the team from the application and is closed is opened there again.
+- Otherwise a new conversation is opened in the Codex application for this project, with its first
+  message written and not sent. That message is one fixed sentence, "Join this project's MeshKore
+  team and wait for requests from your teammates.": no team name, no path, nothing a session
+  chose. **You press Enter once**; Codex joins the team by itself and the session then asks it
+  with `send`. Which team is meant is kept on this computer, not in the link: the session records
+  a pending join for the project folder (for 15 minutes), and the Codex session of that same
+  folder that asks to join with no name gets that team, once. An open team of this computer is
+  entered directly; for a cloud or protected team the invite dialog appears for you, as always:
+  an invite never goes in a link or in that record. The session waits a little and, if you have
+  not pressed Enter yet, says so and goes on: that is not a failure.
+- "Already in the team" is established on this computer: a Codex membership this user's store
+  holds for exactly this project folder, under the identity that peer proves. A project with the
+  same name in another folder, or what a peer says about itself, does not count.
+- At most one link per project every two minutes, whatever the team, and six new conversations an
+  hour for this user: reserved in the store before the link is opened, so calls that arrive
+  together open one.
+- The application is reached through its own `codex:` links, opened in the background (macOS
+  only, for now): it is not brought to the front and nothing in it is clicked or typed. The model
+  is the one you pick in Codex. `MESHKORE_APP_LINKS=off` in the environment stops every such link.
+- On a computer without the Codex application (or not macOS) nothing is opened: the session tells
+  you to open Codex in the project and say "join the MeshKore team <name>".
+
+Not run by us: the new-conversation link (it is covered by tests with a stand-in for the
+application). Measured on the application: loading a conversation through its link.
+
+### A Codex with no window, only on request
+
+`cluster` action `bring` with `headless: true` (`/meshkore:bring --headless`) starts a Codex with
+no window instead. It is for when you ask for one, and **you confirm each such start in a local
+dialog that says it has no window**, whatever the folder's link allows; with no dialog on the
+machine it is refused. The linked folder's level only bounds what it may then do. The
+tool returns its handle once it can really answer (signed in, model accepted, conversation open);
+the session asks it with `send` and stops it with action `dismiss`. Codex must be installed and
+signed in (`codex login`): if it is not, the agent tells you and does not open or drive the Codex
+application.
+
+The Codex with no window is a managed one, apart from your own Codex sessions:
 
 - **Its own identity and conversation.** Handle `codex-managed-<project>`, a new conversation at each
   start. It never resumes a conversation and never touches yours.
@@ -87,11 +123,16 @@ found on `PATH`; where there is none that qualifies, there is no dialog and noth
 folder is shown as its real path, and the grant is stored only if that path still names the same
 directory when you answer. Then one choice about Codex:
 
-| Answer | Agents in that folder… |
+| Answer | A Codex with no window brought in from that folder… |
 |---|---|
-| Ask me each time (the default) | bring Codex in only after you confirm each start; it cannot change any file |
-| Advise, no file changes | bring Codex in by themselves; it cannot change any file |
-| Advise and edit files | bring Codex in by themselves; it may change files inside the project, and nowhere else |
+| Ask me each time (the default) | cannot change any file |
+| Advise, no file changes | cannot change any file |
+| Advise and edit files | may change files inside the project, and nowhere else |
+
+The level bounds what a Codex with no window may do; it never starts one: you confirm each such
+start in a dialog. Codex in its application is not bounded by it: there you see what it does and
+it works under your own Codex settings. A folder linked from the terminal with `--codex no` lets
+agents bring Codex in neither way.
 
 In every case Codex has no network access, and in every case it can read any file this computer
 user can read, not only the folder, and can tell its teammates in that team what it reads.
@@ -100,8 +141,7 @@ A link covers the folder and every folder under it, including ones added later: 
 that holds your projects only if every project you put there may work this way. After that, every
 session whose project is in the folder needs no create or join step: at its first `send`, `bring` or
 status it is placed in its project's own team on this computer (mode 3; two projects with the same
-folder name get different teams). Without a link, and for a cloud team, a dialog asks you before each
-start of Codex. The first time a session makes or joins a team on a computer with no link, the dialog
+folder name get different teams). The first time a session makes or joins a team on a computer with no link, the dialog
 offers one; "not now" is remembered.
 
 For more restriction, do not link, link a single project, or choose "ask me each time".
@@ -249,9 +289,23 @@ that turn the agent reads the message with the `inbox` tool.
   `npx -y github:asimovia/mcp doctor` say which path is active (`launcher`, `queue` or `next turn`
   with the reason).
 
+**In the desktop application** a conversation it has not loaded leaves a queued notice waiting for
+ever. So when the session has not taken the notice after 6 seconds, the application is asked to
+load the conversation, through its own links opened in the background: first
+`codex://threads/wake/<thread>` (loads it, shows nothing), and 6 seconds later, if still not taken,
+`codex://threads/<thread>` (opens it). Only for a session the application hosts: its bundled Codex
+binary AND the application's own main executable are among the session's ancestor processes. The
+same binary run from a terminal gets no link. Only with the thread id the client attached to that
+session's own tool calls; at most one link of each kind per notice, the second kind alone once it
+is known to be the one that works, and none for a growing time (1, 5, 30 minutes) when the
+application answers to neither. macOS only for now.
+
 Measured on codex-cli 0.154 (terminal): the thread id in tool calls, and an idle live session
-starting a turn about ten seconds after the notice is queued. Not measured: the desktop app and
-the IDE extension (their bundled binary has the same `queue` command), Windows and Linux, and a
+starting a turn about ten seconds after the notice is queued. Measured on the desktop application
+(macOS, bundled Codex 0.179): a notice queued for a conversation that is not loaded starts nothing
+(12 s observed); the `wake` link then started the turn in under 1 s without bringing the
+application forward; with the conversation loaded, a queued notice started a turn in under 1 s.
+Not measured: the second link from this program, the IDE extension, Windows and Linux, and a
 notice queued while a turn is running.
 
 The launcher remains an alternative: `npx -y github:asimovia/mcp codex` instead of `codex` runs

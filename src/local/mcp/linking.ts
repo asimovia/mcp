@@ -17,6 +17,7 @@ import {
   LinkError, UNREADABLE, declineLinks, folderId, grantFor, linkFolder, linkFor, linkOn, linkTarget, linkWithout, linksDecided, parentChoice, readLinks, unlinkFolder,
   type BringMode, type FolderId, type Link,
 } from "../runtime/links.js";
+import { bringVisible } from "../adapters/codex-visible.js";
 import { bringCodex, broughtStanding, stopManagedUnder, type BringGrant } from "../adapters/codex-bring.js";
 
 export const LINK_LINE =
@@ -36,10 +37,11 @@ const READS = "In every case Codex has no network access, but it can read any fi
 
 const COVERS = "A link covers the folder and every folder under it, including ones added later.";
 const CODEX_QUESTION =
-  "May agents in that folder bring Codex into their team by themselves?\n\n" +
+  "What may a Codex that agents in that folder bring into their team do?\n\n" +
   "Advise, no file changes: Codex cannot change any file.\n" +
   "Advise and edit files: Codex may change files inside the project, and nowhere else.\n" +
-  "Ask me each time: a dialog like this one asks before Codex is started.\n\n" +
+  "Ask me each time: Codex cannot change any file.\n\n" +
+  "Codex is brought in in its own application, where you see it and press Enter to start it. One with no window is started only after you say yes in a dialog like this one, at each start, whatever you choose here.\n\n" +
   `${READS} It approves nothing for anyone.`;
 
 const WORDS: Record<BringMode, string> = {
@@ -264,10 +266,11 @@ export async function ensureTeam(rt: Runtime): Promise<string | undefined> {
 }
 
 /**
- * Whether this session may bring Codex into `cluster` now, and what that Codex may do. By itself
- * only where the person's link says so, and only into a team of this computer. Everywhere else
- * (no link, "ask each time", a cloud team) the person confirms this one start in a local dialog,
- * and the Codex then reads and advises. No answer: nothing starts.
+ * Whether this session may start a Codex with no window for `cluster` now, and what that Codex may
+ * do. The person says yes to each such start in a local dialog that says it has no window,
+ * whatever the linked folder's level; the level only bounds what the Codex may do ("edit": change
+ * files inside the project; anything else: change none), and "no" refuses outright. No answer, or
+ * no dialog on this machine: nothing starts.
  */
 export async function bringGrant(rt: Runtime, cluster: string | undefined): Promise<BringGrant> {
   const adm = rt.admission(cluster);
@@ -280,32 +283,38 @@ export async function bringGrant(rt: Runtime, cluster: string | undefined): Prom
   if (link?.bring === "no")
     throw new RuntimeError("NOT_ALLOWED", `The person linked this folder (${link.path}) without letting agents bring Codex in. Nothing was started. Tell the person; they can change it with /meshkore:link.`);
   const local = adm.transport !== "relay";
-  if (local && (link?.bring === "advise" || link?.bring === "edit")) return { profile: link.bring, rev, folder };
+  // The linked folder's level bounds what it may do; it never stands for the person's yes to this start.
+  const profile = link?.bring === "edit" ? "edit" : "advise";
   try {
     await confirmLocal(
-      `Let this session start Codex for this project and bring it into its MeshKore team${local ? "" : " (a cloud team)"}?\n\n${folder.path}\n\n` +
-        (link?.bring === "edit" && !local ? "Codex may change files inside this folder, and nowhere else." : "Codex cannot change any file.") +
+      `Let this session start a Codex with NO WINDOW for this project and bring it into its MeshKore team${local ? "" : " (a cloud team)"}?\n\n${folder.path}\n\n` +
+        "It runs in the background: its conversation is not shown in the Codex application. " +
+        (profile === "edit" ? "Codex may change files inside this folder, and nowhere else." : "Codex cannot change any file.") +
         ` ${READS} It approves nothing for anyone.`,
     );
   } catch {
     throw new RuntimeError(
       "NOT_CONFIRMED",
-      `Bringing Codex in here is confirmed by the person in a local dialog, and it was not confirmed (closed, or no dialog on this machine). Nothing was started. Tell the person; do not start Codex another way.${link ? "" : ` ${LINK_LINE}`}`,
+      "A Codex with no window is started only with the person's yes in a local dialog, for each start, and it was not given (closed, or no dialog on this machine). Nothing was started. Tell the person; do not start Codex another way. Without headless, bring opens Codex in its application instead.",
     );
   }
   // The answer holds for the grant and the folder as they were when the question was asked: the start is refused if either changed since.
-  return { profile: link?.bring === "edit" ? "edit" : "advise", rev, folder };
+  return { profile, rev, folder };
 }
 
 const unreadable = (why?: string): string =>
   `What the person allows in this folder cannot be established on this computer, so nothing was started. ${why ?? ""} Tell the person; do not start Codex another way.`;
 
 /**
- * `cluster bring`. Using the one already there starts nothing, so nothing is asked; but that is a
+ * `cluster bring`. By default Codex is brought in where the person sees it (its application). A
+ * Codex with no window is started only when the call asks for one (`headless`), under the rules
+ * below. Using the one already there starts nothing, so nothing is asked; but that is a
  * claim to reuse only. If it is gone by the time the claim is made, the session goes back through
  * the person's grant before anything is started.
  */
-export async function bringIn(rt: Runtime, o: { cluster?: string; model?: string }): Promise<Record<string, unknown>> {
+export async function bringIn(rt: Runtime, o: { cluster?: string; model?: string; headless?: boolean }): Promise<Record<string, unknown>> {
+  // Where the person sees it, unless a Codex with no window was asked for in so many words.
+  if (!o.headless) return bringVisible(rt, o);
   if (broughtStanding(rt, o.cluster)) {
     const { link, rev, why } = grantFor(rt.project);
     if (rev === UNREADABLE) throw new RuntimeError("LINKS_UNAVAILABLE", unreadable(why));

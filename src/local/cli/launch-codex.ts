@@ -12,6 +12,7 @@ import { Runtime, controlSocketFor } from "../runtime/runtime.js";
 import { attachControl } from "../mcp/server.js";
 import { AUTO_APPROVED_TOOLS, appServerSocket, ensureAppServer, mcpOverrides, stopAppServer, CodexWaker, type AppServerClient } from "../adapters/codex.js";
 import { projectDir } from "../paths.js";
+import { appThreadKey } from "../store/db.js";
 import { log, redact } from "../log.js";
 import { flag, type Args } from "./args.js";
 
@@ -44,6 +45,8 @@ export async function launchCodex(a: Args): Promise<number> {
     say((e as Error).message);
   }
   await rt.settle(6000);
+  // A session of the launcher holds these handles now: what the application recorded for them no longer stands.
+  for (const held of rt.members.values()) rt.store.setKv(appThreadKey(held.cluster, held.agent), null);
   const m = [...rt.members.values()][0];
   if (!m) say("not in a MeshKore team yet. In Codex, ask: \"join my MeshKore team\" (a dialog asks for the invite) or \"create a MeshKore team\".");
   const sock = appServerSocket(project + ":" + rt.instance);
