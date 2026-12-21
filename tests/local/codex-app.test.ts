@@ -566,3 +566,13 @@ test("AC-51 · in a folder linked for it, the conversation is made, named and st
   unlinkFolder(three.project);
   assert.deepEqual([modelId("gpt-6.3-astra"), modelId("x; rm -rf"), modelId(undefined)], ["gpt-6.3-astra", undefined, undefined]);
 });
+
+test("AC-53 · a sub-agent's tool call does not become the conversation that is woken", async () => {
+  fresh();
+  const { q } = await pair(null);
+  const SUB = "0199d0c7-aaaa-7bbb-8ccc-0123456789ab";
+  q.observe({ threadId: SUB });
+  assert.match(q.describe(), new RegExp(`thread ${THREAD.slice(0, 8)}`), "the first thread stays");
+  q.observe({ threadId: THREAD });
+  assert.match(q.describe(), new RegExp(`thread ${THREAD.slice(0, 8)}`));
+});

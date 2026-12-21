@@ -235,6 +235,8 @@ export class CodexQueueWaker {
     /** The thread id the client attached to a tool call of this session, and when it last did. */
     metaThread = null;
     metaAt = 0;
+    /** Another thread this process heard from (see `observe`). */
+    other = null;
     /** The application that hosts this session (its bundle), or null: looked up once. */
     host;
     hostOf;
@@ -280,8 +282,15 @@ export class CodexQueueWaker {
         const id = threadFromMeta(meta);
         if (!id)
             return;
-        this.metaThread = id;
         this.metaAt = Date.now();
+        // One process serves one conversation and the sub-agents it spawns, and each names its own thread. The
+        // conversation is the thread that called first: a later, different id is a sub-agent's, which cannot be
+        // woken from outside. It is kept aside, and used only if the first one turns out not to take a notice.
+        if (this.metaThread && this.metaThread !== id) {
+            this.other = id;
+            return;
+        }
+        this.metaThread = id;
         this.setThread(id, "client");
         this.persist();
     }
@@ -367,6 +376,17 @@ export class CodexQueueWaker {
             this.lastOutput = r.out;
             this.followUp(thread, batch.items);
             return true;
+        }
+        // The thread taken for the conversation is one that can never take a notice (a sub-agent's, or archived),
+        // and this process heard from another: that one is the conversation. Tried once.
+        if (/sub-agent|is archived/i.test(r.why) && this.other && this.other !== thread) {
+            const next = this.other;
+            this.other = null;
+            this.metaThread = next;
+            this.setThread(next, "client");
+            this.persist();
+            log("info", "the recorded Codex thread cannot take notices; using the other thread of this process");
+            return this.deliver(batch);
         }
         this.lastError = r.why;
         log("warn", "codex queue did not take the notice; the message waits for the next turn", { why: r.why });
