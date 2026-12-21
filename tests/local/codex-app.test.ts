@@ -16,6 +16,8 @@ const { appOf, hostApp, newThreadLink, openInBackground, setInstalledApp, setLin
 const { JOIN_PROMPT, visibleLimits } = await import("../../src/local/adapters/codex-visible.js");
 const { setCreator, modelId } = await import("../../src/local/adapters/codex-create.js");
 const { runLocalTool } = await import("../../src/local/mcp/server.js");
+// The windowless worker is off in every shipped path; these tests exercise it directly.
+(await import("../../src/local/mcp/linking.js")).windowless.allowed = true;
 const { instructions } = await import("../../src/local/mcp/awareness.js");
 const { canonicalDir, declineLinks, linkFolder, unlinkFolder } = await import("../../src/local/runtime/links.js");
 const { setDialogHook } = await import("../../src/local/cli/dialog.js");
@@ -371,6 +373,19 @@ test("review · 2 · the application is asked once per project whatever the team
   assert.equal(opened.length, 3, "the fourth and fifth projects open nothing");
 });
 
+test("AC-54 · no tool call starts a Codex with no window", async () => {
+  const { windowless } = await import("../../src/local/mcp/linking.js");
+  const { a } = await team("nowin-app", dir("nowin"));
+  windowless.allowed = false;
+  try {
+    const r = await tool(a, { action: "bring", client: "codex", headless: true });
+    assert.equal(r.data.error.code, "NO_WINDOWLESS");
+    assert.equal(a.store.managedRows().length, 0);
+  } finally {
+    windowless.allowed = true;
+  }
+});
+
 test("review · 1 · a Codex with no window is the person's own yes for each start, whatever the linked folder allows", async () => {
   fresh();
   const opened = application();
@@ -430,7 +445,7 @@ test("bring: a cloud team's invite never goes in a link; a folder linked with \"
   const { a: c } = await team("bare");
   const none = await tool(c, { action: "bring", client: "codex" });
   assert.equal(none.data.error.code, "NO_CODEX_APP");
-  assert.match(none.data.error.message, /Ask the person to open Codex in this project and tell it "join the MeshKore team bare-team-\d+"\. A Codex with no window is started only when the person asks for one \(bring with headless: true; a dialog asks them\).*Do not open or drive any application/s);
+  assert.match(none.data.error.message, /Ask the person to open Codex in this project and tell it "join the MeshKore team bare-team-\d+"\. A Codex with no window is never started\. Do not open or drive any application/s);
   assert.equal(opened.length, 1, "only the cloud team's one");
   assert.equal(c.store.managedRows().length, 0);
 });
@@ -519,7 +534,7 @@ test("review · 5 · a conversation is opened again only under its binding, and 
 test("the session is told how Codex is brought in: in its application, visible; windowless only when the person asks", async () => {
   const a = rt({ project: dir("told"), kind: "claude-code", transport: "direct" });
   await a.openTeam("told-team", undefined, "direct", true);
-  assert.match(instructions(a), /Codex works in its own application, where the person sees the conversation.*the person presses Enter once.*A Codex with no window is only for when the person asks for one \(headless: true/s);
+  assert.match(instructions(a), /Codex works in its own application, where the person sees the conversation.*the person presses Enter once.*No agent is ever started without a window the person sees/s);
 });
 
 test("AC-51 · in a folder linked for it, the conversation is made, named and started for the person: no Enter, no question, the model asked for", async () => {

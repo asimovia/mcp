@@ -83,5 +83,5 @@ export function config(env?: Env): Config {
 
 /** The server's own identity. ONE declaration — see package.json note. */
 export const SERVER_NAME = "meshkore-mcp";
-export const SERVER_VERSION = "0.6.3";
+export const SERVER_VERSION = "0.6.4";
 export const MCP_PROTOCOL_VERSION = "2024-11-05";

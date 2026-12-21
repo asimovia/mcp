@@ -19,6 +19,7 @@ import { HookWaker } from "../adapters/claude-hook.js";
 import { CodexQueueWaker } from "../adapters/codex-queue.js";
 import { Store } from "../store/db.js";
 import { projectDir } from "../paths.js";
+import { hiddenHost, hostChain, NO_WINDOW } from "../runtime/host-window.js";
 import { LOCAL_TOOLS, HOSTED_NAMES, callHosted, toolDefinitions } from "./tools.js";
 import { instructions, nameReminder, updatesBlock } from "./awareness.js";
 export const PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -142,7 +143,12 @@ export async function serveStdio(o = {}) {
     let hook = null;
     let queue = null;
     const channel = !!o.channel && kind === "claude-code";
-    if (!launcher) {
+    // A run with no window joins no team: no runtime, no stored membership taken back, no folder link applied.
+    const why = launcher ? null : hiddenHost(process.env, hostChain());
+    const hidden = why ? NO_WINDOW(why) : null;
+    if (why)
+        log("warn", "host has no window: teams are off for this run", { why, kind });
+    if (!launcher && !hidden) {
         // Claude Code gives its session id to the servers it starts (measured, not documented): a resumed
         // session then connects under its own name at once. The hooks confirm it, or correct it after /clear.
         const session = kind === "claude-code" ? process.env.CLAUDE_CODE_SESSION_ID?.trim() : undefined;
@@ -222,7 +228,7 @@ export async function serveStdio(o = {}) {
         switch (m.method) {
             case "initialize": {
                 const asked = typeof params.protocolVersion === "string" ? params.protocolVersion : "";
-                const text = proxy ? (await call(proxy, "/instructions")).text : instructions(rt);
+                const text = hidden ?? (proxy ? (await call(proxy, "/instructions")).text : instructions(rt));
                 return write({
                     id,
                     result: {
@@ -248,6 +254,12 @@ export async function serveStdio(o = {}) {
                 const args = params.arguments ?? {};
                 // A Codex client names its thread in each call's `_meta`.
                 queue?.observe(params._meta);
+                if (hidden) {
+                    // The public network needs no team; everything else needs a session the person sees.
+                    if (HOSTED_NAMES.has(name))
+                        return write({ id, result: await callHosted(name, args) });
+                    return write({ id, result: { content: [{ type: "text", text: JSON.stringify({ error: { code: "NO_WINDOW", message: hidden } }) }], isError: true } });
+                }
                 const result = proxy ? await call(proxy, "/tool", { name, arguments: args }, 60_000) : await runLocalTool(rt, name, args);
                 queue?.persist();
                 return write({ id, result });
@@ -257,7 +269,7 @@ export async function serveStdio(o = {}) {
             case "resources/read": {
                 if (params.uri !== "meshkore://roster")
                     return write({ id, error: { code: -32602, message: "unknown resource" } });
-                const text = proxy ? (await call(proxy, "/instructions")).text : instructions(rt);
+                const text = hidden ?? (proxy ? (await call(proxy, "/instructions")).text : instructions(rt));
                 return write({ id, result: { contents: [{ uri: "meshkore://roster", mimeType: "text/plain", text }] } });
             }
             default:

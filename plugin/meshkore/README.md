@@ -60,58 +60,13 @@ to a teammate's message without you typing.
 Not run by us: the new-conversation link (it is covered by tests with a stand-in for the
 application). Measured on the application: loading a conversation through its link.
 
-### A Codex with no window, only on request
+### Nothing runs without a window
 
-`cluster` action `bring` with `headless: true` (`/meshkore:bring --headless`) starts a Codex with
-no window instead. It is for when you ask for one, and **you confirm each such start in a local
-dialog that says it has no window**, whatever the folder's link allows; with no dialog on the
-machine it is refused. The linked folder's level only bounds what it may then do. The
-tool returns its handle once it can really answer (signed in, model accepted, conversation open);
-the session asks it with `send` and stops it with action `dismiss`. Codex must be installed and
-signed in (`codex login`): if it is not, the agent tells you and does not open or drive the Codex
-application.
-
-The Codex with no window is a managed one, apart from your own Codex sessions:
-
-- **Its own identity and conversation.** Handle `codex-managed-<project>`, a new conversation at each
-  start. It never resumes a conversation and never touches yours.
-- **One team.** Only the team it was brought into, whatever else your Codex is a member of.
-- **A restricted profile, set and checked at each start**, not taken from your Codex configuration:
-  a sandbox that cannot write anywhere and has no network (or, only where your link says so, one
-  that may write inside the project and nowhere else), no approvals (a request for one is declined
-  at once, never granted), the project as working directory, and no MCP server other than MeshKore.
-  If Codex does not confirm all of it in full (working directory, sandbox, every writable folder,
-  approval policy, and a complete list of MCP servers in which only MeshKore is on, running, with
-  exactly its three message tools), it is not started.
-- **It can read more than the project.** Codex offers no sandbox that confines reading to one
-  folder and reports it, so none is promised: the brought Codex can read any file this computer
-  user can read, and can tell its teammates in that team what it reads. The dialog says so where
-  you consent. Bring it only into a team whose members may see what your user can read.
-- **Codex features switched off, each one confirmed.** Connectors (`apps`), plugins
-  (`plugins`, `remote_plugin`), browser and computer control (`browser_use`, `browser_use_external`,
-  `computer_use`, `in_app_browser`, `in_app_local_automation`), sub-agents (`multi_agent`), hooks
-  (`hooks`) and image generation (`image_generation`): Codex is asked for its feature list, and
-  again with those switched off, and each one it has must then be reported off. If the list cannot
-  be read or understood, or one stays on, Codex is not started. What is confirmed is Codex's own
-  report of these named features; a feature under another name is not covered, and web search is
-  set off in the configuration without a report to confirm it.
-- **Only under your current grant.** A start carries the revision of what you allowed; the new
-  process checks it again by itself at the start, every few seconds and before each turn, and stops
-  when you change or remove the link. It never falls back to a default permission.
-- **Messages only.** It can send a direct message or a reply in that team and read its inbox, its
-  status and the roster: no broadcast, no joining or leaving, no public network. Its name, role and
-  status are fixed by its runtime.
-- **One per project and team**, shared by every session that asks; at most 4 at once on the computer
-  (`meshkore link --max-agents <n>`); it stops after 30 minutes without a message. `dismiss` stops it
-  and keeps its membership; its place is held until its processes are confirmed gone, and a stop
-  that could not be confirmed is said in the result.
-- **Nothing secret in arguments or logs.** A team of this computer is joined by its name; a cloud
-  team's invite goes to the new process on its standard input. That process gets a short list of
-  environment variables (no provider keys, nothing of the session's host). Its log is in `logs/` of
-  the MeshKore state directory, never in the chat: fixed codes and whole, redacted, length-bounded
-  lines only.
-
-Any other client, or another computer, is yours to bring in: open it and join the team there.
+Every agent in a team is a session you can open, read and stop. `bring` never starts a Codex with
+no window, and a run that has none of its own joins no team and reads no team message: Claude Code
+in print mode or driven through its SDK (`claude -p`), Codex in its non-interactive mode
+(`codex exec`), and this server started by an agent from its own shell. In such a run every team
+tool answers `NO_WINDOW`; the public-network tools still work.
 
 ### Link a folder once
 

@@ -174,7 +174,7 @@ export async function bringVisible(rt, o = {}) {
     const app = canOpenLinks() ? installedApp() : null;
     if (!app)
         throw new RuntimeError("NO_CODEX_APP", `The Codex application was not found on this computer (it is opened from here on macOS only, for now), so nothing was opened. Ask the person to open Codex in this project and tell it ${say}. ` +
-            "A Codex with no window is started only when the person asks for one (bring with headless: true; a dialog asks them). Do not open or drive any application.");
+            "A Codex with no window is never started. Do not open or drive any application.");
     // The team is named in this user's store, not in the link: the Codex session of this project that asks to join gets it.
     // It is recorded only by the call that opens the conversation: a call that opens nothing changes no team already waiting.
     const pending = { cluster, transport: adm.transport, ...(adm.team ? { team: adm.team } : {}), expires: Date.now() + visibleLimits.pendingMs };

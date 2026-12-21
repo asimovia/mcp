@@ -32,7 +32,7 @@ const CODEX_QUESTION = "What may a Codex that agents in that folder bring into t
     "Advise, no file changes: Codex cannot change any file.\n" +
     "Advise and edit files: Codex may change files inside the project, and nowhere else.\n" +
     "Ask me each time: Codex cannot change any file.\n\n" +
-    "Codex is brought in in its own application, where you see it and press Enter to start it. One with no window is started only after you say yes in a dialog like this one, at each start, whatever you choose here.\n\n" +
+    "Codex is brought in in its own application, where you see it and press Enter to start it. One with no window is never started.\n\n" +
     `${READS} It approves nothing for anyone.`;
 const WORDS = {
     no: "agents may not bring it in",
@@ -308,10 +308,14 @@ const unreadable = (why) => `What the person allows in this folder cannot be est
  * claim to reuse only. If it is gone by the time the claim is made, the session goes back through
  * the person's grant before anything is started.
  */
+/** Off in every shipped path; the tests of the windowless worker turn it on in their own process. */
+export const windowless = { allowed: false };
 export async function bringIn(rt, o) {
-    // Where the person sees it, unless a Codex with no window was asked for in so many words.
     if (!o.headless)
         return bringVisible(rt, o);
+    // No tool call starts an agent the person cannot see. The windowless worker stays behind this switch for its own tests.
+    if (!windowless.allowed)
+        throw new RuntimeError("NO_WINDOWLESS", "Codex is brought in only where the person sees it: its application. A Codex with no window is not started. Call bring without headless.");
     if (broughtStanding(rt, o.cluster)) {
         const { link, rev, why } = grantFor(rt.project);
         if (rev === UNREADABLE)

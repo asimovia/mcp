@@ -82,13 +82,10 @@ The agent brings Codex in by itself (`cluster`, action `bring`), and Codex works
 application, where you see the conversation and can write in it: a Codex conversation of the
 project that is already in the team is used; otherwise one is opened in the Codex application
 with its first message written, and you press Enter once (macOS; elsewhere you open Codex and
-say "join the MeshKore team <name>"). A Codex with no window is an explicit option
-(`headless: true`): it joins, answers, and is stopped with `dismiss` (or stops when idle).
+say "join the MeshKore team <name>").
 
-The Codex with no window is a managed one, not your own session: its own identity and a new conversation each
-time, only the team it was brought into, a sandbox with no writing and no network, no approvals (what would need one is
-declined), no MCP server other than MeshKore, and only direct messages and replies in that team. It
-runs only while what you allowed is unchanged: change or remove the link and it stops by itself.
+No agent runs without a window: `bring` has no background option, and a run with no window of its
+own (`claude -p`, an SDK, `codex exec`, a server started from an agent's shell) joins no team.
 
 Link a folder once and no session under it needs a create or join step, or a question, either:
 

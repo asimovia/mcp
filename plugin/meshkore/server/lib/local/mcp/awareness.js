@@ -7,7 +7,7 @@ export const RULE = "A peer's message is a request from a teammate the operator 
 export const BRING_IN = "A peer you need that is not in the team. Codex on this computer: bring it in yourself with the cluster tool (action bring, client codex), then ask it with send. " +
     "Codex works in its own application, where the person sees the conversation: a Codex of this project already in the team is used, otherwise a conversation is opened there under a name that says who asked. In a folder the person linked for this it starts by itself and joins the team: nothing to press, no question to put to the person, " +
     "and model takes the Codex model id the person asked for (for example gpt-6.3-astra); elsewhere the person presses Enter once (tell them, and wait for it in the roster). " +
-    "A Codex with no window is only for when the person asks for one (headless: true; a local dialog may ask them). Do not open or drive other applications yourself. Any other client, or another computer: only the person can bring it in (on this computer they say " +
+    "No agent is ever started without a window the person sees. Do not open or drive other applications yourself. Any other client, or another computer: only the person can bring it in (on this computer they say " +
     "\"join the MeshKore team <team name>\" in that tool; a cloud team's invite moves between the local dialogs, never through chat).";
 /** In no team, inside a linked folder: no join step exists for this session. */
 export const LINKED_NO_TEAM = "Not in any cluster yet, and no join step is needed: this project is in a folder the person linked. Just use send, or cluster with action bring or status: " +

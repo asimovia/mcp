@@ -35,7 +35,7 @@ const cluster = {
     description: "Private clusters (teams). List, status or members (one line per online peer: handle, client / project, session name, role, status and task; `detail: true` adds the full records). reconnect: take the cluster back after its link shows `replaced` (another process used this identity) — only when the person asks. " +
         "On this computer (transport direct or local) a team is open to the same user by its name: create with a name joins it if it exists, and join with just `name` enters it — no dialog, nothing to copy. " +
         "A cloud team (the default transport) and a protected local team need the invite, entered in a local dialog (join without `name`). Never paste or request an invite in chat. " +
-        "bring (client codex): Codex joins this team for this project in its application, visible to the person (reused if there; else the person presses Enter there once). headless: a restricted windowless one (a dialog may ask); dismiss stops it. Never drive an app. " +
+        "bring (client codex): Codex joins this team for this project in its application, visible to the person (reused if there; else the person presses Enter there once). Never one with no window. dismiss stops a brought one. Never drive an app. " +
         "link / unlink: the person's own grant, made in a local dialog; only when the person asks.",
     inputSchema: {
         type: "object",
@@ -56,7 +56,6 @@ const cluster = {
             detail: { type: "boolean", description: "members: also return each peer's full record" },
             client: { type: "string", enum: [...BRINGABLE], description: "bring" },
             model: { type: "string", description: "bring: model id" },
-            headless: { type: "boolean", description: "bring" },
             handle: { type: "string", description: "dismiss: its handle" },
             folder: { type: "string", description: "link/unlink (default: this project)" },
         },

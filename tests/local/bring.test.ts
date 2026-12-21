@@ -12,6 +12,8 @@ const home = isolate();
 const { Runtime } = await import("../../src/local/runtime/runtime.js");
 const { FakeRelay } = await import("./fakes/relay.js");
 const { runLocalTool } = await import("../../src/local/mcp/server.js");
+// The windowless worker is off in every shipped path; these tests exercise it directly.
+(await import("../../src/local/mcp/linking.js")).windowless.allowed = true;
 const { bringCodex, bringLimits, managedEnv, setBringCommand } = await import("../../src/local/adapters/codex-bring.js");
 const { findOpenTeam } = await import("../../src/local/runtime/open-teams.js");
 const { parseInvite } = await import("../../src/local/protocol/invite.js");

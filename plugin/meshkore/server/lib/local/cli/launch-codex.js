@@ -2,7 +2,6 @@
  * `meshkore codex` — the Codex launcher. Starts (or reuses) this
  * project's app-server, holds the runtime for the Codex identity, maps the
  * thread, and attaches the person's normal interface with `codex --remote`.
- * `--headless` keeps it running without the interface (automation, tests).
  */
 import { openSync, readFileSync } from "node:fs";
 import { spawn } from "node:child_process";
@@ -19,7 +18,10 @@ export async function launchCodex(a) {
     const project = projectDir(flag(a, "project"));
     const codexBin = flag(a, "codex-bin") ?? process.env.MESHKORE_CODEX_BIN ?? "codex";
     const model = flag(a, "model") ?? process.env.MESHKORE_CODEX_MODEL;
-    const headless = a.flags.headless === true;
+    if (a.flags.headless === true) {
+        process.stderr.write("meshkore codex: --headless is gone: an agent in a team runs where you can see it. Run it without the flag, in a terminal.\n");
+        return 1;
+    }
     const approval = flag(a, "tool-approval") ?? "approve";
     if (approval !== "approve" && approval !== "prompt")
         throw new Error("--tool-approval is approve or prompt");
@@ -130,10 +132,6 @@ export async function launchCodex(a) {
     };
     process.on("SIGINT", () => void stop(0));
     process.on("SIGTERM", () => void stop(0));
-    if (headless) {
-        say(`headless; attach an interface with: codex resume ${waker.threadId} --remote unix://${sock}`);
-        return new Promise(() => undefined);
-    }
     // With --invite-stdin our stdin is the (finished) pipe the invite came from:
     // give the interface the terminal instead.
     let input = "inherit";
@@ -142,7 +140,7 @@ export async function launchCodex(a) {
             input = openSync("/dev/tty", "r");
         }
         catch {
-            say("no terminal to attach the Codex interface to; use --headless");
+            say("no terminal to attach the Codex interface to");
         }
     }
     const tui = spawn(codexBin, ["resume", waker.threadId, "--remote", `unix://${sock}`, "-C", project], { stdio: [input, "inherit", "inherit"] });

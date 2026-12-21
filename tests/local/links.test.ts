@@ -11,6 +11,8 @@ const home = isolate();
 
 const { Runtime } = await import("../../src/local/runtime/runtime.js");
 const { runLocalTool } = await import("../../src/local/mcp/server.js");
+// The windowless worker is off in every shipped path; these tests exercise it directly.
+(await import("../../src/local/mcp/linking.js")).windowless.allowed = true;
 const { instructions } = await import("../../src/local/mcp/awareness.js");
 const { linkFolder, unlinkFolder, linkFor, linkOn, grantFor, readLinks, isInside, under, linksDecided, canonicalDir, linkLimits, setMaxAgents, declineLinks, LinkStoreError } = await import("../../src/local/runtime/links.js");
 const { resolveCodexBin } = await import("../../src/local/adapters/codex-queue.js");
