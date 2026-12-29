@@ -35,6 +35,8 @@ export function instructions(rt) {
         return lines.join("\n");
     }
     const lines = ["MeshKore collaboration: this session can talk to peer coding agents in private clusters."];
+    if (rt.ideCluster)
+        lines.push("Local Codex and Claude Code are linked on this computer. Use cluster members and send directly. No invite or join needed. Other teams require an explicit cluster.");
     if (!rt.members.size) {
         lines.push(linkFor(rt.project)?.autoJoin ? LINKED_NO_TEAM : UNLINKED_NO_TEAM);
     }
@@ -73,7 +75,7 @@ export function updatesBlock(rt) {
     const d = rt.drain();
     const parts = [];
     if (d.notices.length)
-        parts.push("Notices for the person:\n" + d.notices.map((n) => `- ${n}`).join("\n"));
+        parts.push("Notices for the person:\n" + [...new Set(d.notices)].map((n) => `- ${n}`).join("\n"));
     if (d.roster.length)
         parts.push("Team changes: " + d.roster.join("; ") + ".");
     if (d.messages.length)

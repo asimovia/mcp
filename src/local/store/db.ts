@@ -14,7 +14,7 @@ import { join } from "node:path";
 import { checkFile, stateDir } from "../paths.js";
 
 /** Bumped whenever SCHEMA changes: a store already at this version skips the migration. */
-const SCHEMA_VERSION = 4;
+const SCHEMA_VERSION = 5;
 /** How long one statement waits for another process's lock before SQLITE_BUSY. */
 const BUSY_MS = 15_000;
 
@@ -69,6 +69,9 @@ CREATE TABLE IF NOT EXISTS inbox(
   PRIMARY KEY(cluster, agent, id));
 CREATE INDEX IF NOT EXISTS inbox_pending ON inbox(cluster, agent, wake, received_at);
 CREATE INDEX IF NOT EXISTS inbox_thread ON inbox(cluster, agent, thread);
+CREATE TABLE IF NOT EXISTS local_channels(
+  cluster TEXT NOT NULL, first_did TEXT NOT NULL, second_did TEXT NOT NULL,
+  thread TEXT NOT NULL UNIQUE, PRIMARY KEY(cluster, first_did, second_did));
 CREATE TABLE IF NOT EXISTS threads(
   cluster TEXT NOT NULL, agent TEXT NOT NULL, thread TEXT NOT NULL, peer TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open',
   hop INTEGER NOT NULL DEFAULT 1, subject TEXT, updated_at INTEGER NOT NULL, PRIMARY KEY(cluster, agent, thread));
@@ -642,10 +645,10 @@ export class Store {
   /** Drop what is past its retention: processed ids, finished outbox rows, old activations. */
   purge(retentionSecs: number): void {
     const cut = Date.now() - retentionSecs * 1000;
-    this.run("DELETE FROM inbox WHERE received_at<?", cut);
-    this.run("DELETE FROM threads WHERE updated_at<? AND status='open'", cut);
+    this.run("DELETE FROM inbox WHERE received_at<? AND thread NOT IN (SELECT thread FROM local_channels)", cut);
+    this.run("DELETE FROM threads WHERE updated_at<? AND thread NOT IN (SELECT thread FROM local_channels) AND status='open'", cut);
     this.run("DELETE FROM peers WHERE online=0 AND seen_at<?", cut);
-    this.run("DELETE FROM outbox WHERE updated_at<? AND (k='grp' OR state IN ('responded','failed','expired','accepted_by_session','processing','received_by_runtime'))", cut);
+    this.run("DELETE FROM outbox WHERE updated_at<? AND thread NOT IN (SELECT thread FROM local_channels) AND (k='grp' OR state IN ('responded','failed','expired','accepted_by_session','processing','received_by_runtime'))", cut);
     this.run("DELETE FROM session_budget WHERE ts<?", Date.now() - 2 * 3600_000);
     this.run("DELETE FROM activations WHERE ts<?", Date.now() - 2 * 3600_000);
     this.run("DELETE FROM notices WHERE shown_at IS NOT NULL AND shown_at<?", cut);

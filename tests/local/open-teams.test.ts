@@ -109,3 +109,33 @@ test("the record is in this user's private store: 0700 directory, 0600 file, the
     assert.ok(readFileSync(join(dir, f), "utf8").startsWith("mk1."));
   }
 });
+
+test("operator-enabled local IDEs join without dialogs and exchange ten direct messages", async () => {
+  const { writeFileSync, unlinkSync } = await import("node:fs");
+  const marker = join(home, "local-ides.enabled");
+  writeFileSync(marker, "codex+claude-code", {mode:0o600});
+  try {
+    const a = rt("codex"), b = rt("claude-code");
+    const first = (await tool(a,{action:"join"})).json;
+    assert.equal(first.transport,"direct", JSON.stringify(first));
+    const second = (await tool(b,{action:"join"})).json;
+    assert.equal(first.cluster, second.cluster);
+    assert.equal((await tool(a,{action:"join"})).json.agent,first.agent);
+    await until(() => a.peersOf().some(p=>p.secure) && b.peersOf().some(p=>p.secure));
+    let last = "", thread = "";
+    for (let hop=1;hop<=10;hop++) {
+      const sender = hop%2 ? a : b, receiver = hop%2 ? b : a;
+      const sent = await runLocalTool(sender,"send",{text:"test "+hop,...(last ? {action:"reply",reply_to:last} : {action:"direct",to:second.agent})});
+      const result = JSON.parse(sent.content[0]!.text);
+      assert.equal(result.local_channel,true,JSON.stringify(result));
+      thread ||= result.thread;
+      assert.equal(result.thread,thread);
+      assert.equal(result.hop,hop);
+      last = result.id;
+      await until(()=>receiver.hasPendingWake());
+      assert.equal(receiver.inbox({unread_only:true})[0]?.id,last);
+    }
+    assert.ok((await tool(a,{action:"join",protected:true})).json.error);
+    assert.ok((await tool(b,{action:"join",transport:"relay"})).json.error);
+  } finally { unlinkSync(marker); }
+});

@@ -10,6 +10,7 @@
  * each with its own handler over the same Runtime.
  */
 
+import { SERVER_VERSION } from "../../config.js";
 import { USER_AGENT } from "../net/relay-api.js";
 import { confirmLocal, localInvite, showInvite } from "../cli/dialog.js";
 import { listToolDefinitions } from "../../tools/index.js";
@@ -18,7 +19,7 @@ import { STATUSES, type Priority, type Reference } from "../protocol/envelope.js
 import { parseThreadId } from "../adapters/codex-queue.js";
 import { BRINGABLE, dismissCodex, managedList } from "../adapters/codex-bring.js";
 import { pendingOpenTeam, takePendingJoin } from "../adapters/codex-visible.js";
-import { bringIn, ensureTeam, firstConnection, leftTeam, linkByDialog, linkState, unlinkByDialog } from "./linking.js";
+import { connectIDEs, directIDEs, bringIn, ensureTeam, firstConnection, leftTeam, linkByDialog, linkState, unlinkByDialog } from "./linking.js";
 
 export interface LocalTool {
   name: string;
@@ -43,15 +44,15 @@ const cluster: LocalTool = {
   name: "cluster",
   description:
     "Private clusters (teams). List, status or members (one line per online peer: handle, client / project, session name, role, status and task; `detail: true` adds the full records). reconnect: take the cluster back after its link shows `replaced` (another process used this identity) — only when the person asks. " +
-    "On this computer (transport direct or local) a team is open to the same user by its name: create with a name joins it if it exists, and join with just `name` enters it — no dialog, nothing to copy. " +
-    "A cloud team (the default transport) and a protected local team need the invite, entered in a local dialog (join without `name`). Never paste or request an invite in chat. " +
+    "Same-user direct or local teams support create and join by name. " +
+    "Authorized local IDEs auto-connect. Bare join reuses their direct team. Use transport relay or protected for an invite. Never paste or request an invite in chat. " +
     "bring (client codex): Codex joins this team for this project in its application, visible to the person (reused if there; else the person presses Enter there once). Never one with no window. dismiss stops a brought one. Never drive an app. " +
     "link / unlink: the person's own grant, made in a local dialog; only when the person asks.",
   inputSchema: {
     type: "object",
     properties: {
       action: { type: "string", enum: ["create", "join", "leave", "list", "status", "members", "reconnect", "bring", "dismiss", "link", "unlink"] },
-      name: { type: "string", description: "create: team name. join: the name of an open team on this computer (omit it to enter an invite in the dialog)" },
+      name: { type: "string", description: "create: team name. join: the name of an open team on this computer (omit for the authorized local IDE team)" },
       protected: { type: "boolean", description: "create, local modes: require the invite to join (default: open to this computer's user by name). Cloud teams always require it" },
       open: { type: "boolean", description: "create: open by name (the default on this computer); refused for a cloud team" },
       agent_name: { type: "string", description: "create/join: this session's handle (default: client-project)" },
@@ -84,6 +85,12 @@ const cluster: LocalTool = {
       const n = [placed, ...notes].filter(Boolean).join(" ");
       return n ? { ...r, note: [n, (r as { note?: string }).note].filter(Boolean).join(" ") } : r;
     };
+    if ((a.action === "create" || a.action === "join") && directIDEs(rt) &&
+        a.protected !== true && !a.relay && (!a.transport || a.transport === "direct" || (a.transport === "local" && !str(a.name))) && a.invite === undefined) {
+      const team = str(a.name);
+      const result = team ? await rt.openTeam(team, str(a.agent_name), "direct", a.action === "create") : await connectIDEs(rt);
+      return bind({...result, link: await rt.connectionState(result.cluster)});
+    }
     switch (a.action) {
       case "bring": {
         const client = str(a.client) ?? "codex";
@@ -92,7 +99,7 @@ const cluster: LocalTool = {
             "UNSUPPORTED_CLIENT",
             `Only ${BRINGABLE.join(", ")} can be brought in from a session, on this computer. Any other client, or another computer, is the person's to bring in: on this computer they say "join the MeshKore team <team name>" in that tool. Do not open or drive other applications.`,
           );
-        const first = await firstConnection(rt);
+        const first = directIDEs(rt) ? undefined : await firstConnection(rt);
         const joined = await ensureTeam(rt);
         // The team first (refused before any question when there is none), then the person's grant, then the start.
         return noted(await bringIn(rt, { cluster: str(a.cluster), model: str(a.model), headless: a.headless === true }), joined, first);
@@ -104,7 +111,7 @@ const cluster: LocalTool = {
       case "unlink":
         return unlinkByDialog(rt, str(a.folder));
       case "create": {
-        const first = await firstConnection(rt);
+        const first = directIDEs(rt) ? undefined : await firstConnection(rt);
         const t = str(a.transport);
         if (t !== undefined && t !== "relay" && t !== "local" && t !== "direct") throw new RuntimeError("BAD_TRANSPORT", "transport is relay, local or direct");
         const transport = t === "local" ? "daemon" : t === "direct" ? "direct" : t === "relay" ? "relay" : undefined;
@@ -127,7 +134,7 @@ const cluster: LocalTool = {
       }
       case "join": {
         if (a.invite !== undefined) throw new RuntimeError("SECRET", "Enter the invite only in the local dialog");
-        const first = await firstConnection(rt);
+        const first = directIDEs(rt) ? undefined : await firstConnection(rt);
         const byName = str(a.name);
         if (byName) {
           const t = str(a.transport);
@@ -154,14 +161,17 @@ const cluster: LocalTool = {
       case "leave": {
         await confirmLocal("Leave this cluster and delete this local membership and its messages?");
         leftTeam(rt);
-        return rt.leave(str(a.cluster));
+        const removed = rt.leave(str(a.cluster));
+        if (rt.ideCluster === removed.cluster) rt.ideCluster = undefined;
+        return removed;
       }
       case "list":
       case "status":
         return noted({ clusters: rt.clusters(), ...(a.action === "status" ? { me: rt.getState(), wake: rt.wakePath(), ...linkState(rt), ...(rt.only ? {} : { brought_agents: managedList(rt.store) }) } : {}) });
       case "members": {
-        const c = rt.clusters().find((x) => x.cluster === str(a.cluster) || x.name === str(a.cluster)) ?? rt.clusters()[0];
-        const r = rt.roster(str(a.cluster));
+        const selected = str(a.cluster) ?? rt.ideCluster;
+        const c = rt.clusters().find((x) => x.cluster === selected || x.name === selected) ?? rt.clusters()[0];
+        const r = rt.roster(selected);
         return noted({
           you: c?.me,
           ...(rt.sessionName ? { session_name: rt.sessionName } : {}),
@@ -182,7 +192,7 @@ const cluster: LocalTool = {
 const send: LocalTool = {
   name: "send",
   description:
-    "Message a peer agent in a cluster. `to` is a peer's full handle, or its session name (the end of the handle), its client-project or its role when exactly one online peer matches; an ambiguous `to` is refused with the candidates. Keep credentials out. Anyone with the cluster secret can read broadcasts. Encrypted end to end; returns the message id and its delivery state (queued while the peer is offline, kept until it expires). direct: to one peer. reply: answer a received message (reply_to its id). broadcast: every capable peer, not kept for later.",
+    "Use a full handle or a unique name, role or client-project. Local claude:project and codex:project select by folder. Local Claude/Codex DMs share a persistent channel. Keep credentials out. Anyone with the cluster secret can read broadcasts. Encrypted end to end; delivery_pending means unconfirmed. Check inbox delivery by id for later failures. Runtime receipt does not prove a wake. Returns the message id and its delivery state (queued while the peer is offline, kept until it expires). direct: to one peer. reply: answer a received message (reply_to its id). broadcast: every capable peer, not kept for later.",
   inputSchema: {
     type: "object",
     properties: {
@@ -205,8 +215,8 @@ const send: LocalTool = {
     if (action !== "direct" && action !== "reply" && action !== "broadcast") throw new RuntimeError("BAD_ACTION", "action must be direct, reply or broadcast");
     // A linked project's session needs no join step before its first message.
     await ensureTeam(rt);
-    return rt.send({
-      cluster: str(a.cluster),
+    const result = rt.send({
+      cluster: str(a.cluster) ?? (action === "broadcast" ? undefined : rt.ideCluster),
       to: str(a.to),
       broadcast: action === "broadcast",
       text: typeof a.text === "string" ? a.text : "",
@@ -217,6 +227,31 @@ const send: LocalTool = {
       references: Array.isArray(a.references) ? (a.references as Reference[]) : undefined,
       plain: false,
     });
+    if (action === "broadcast" || typeof result.id !== "string") return result;
+    const id = result.id;
+    // Bound only the tool's wait for the first receipt. Delivery continues independently.
+    if (result.state === "sent") {
+      await new Promise<void>((resolve) => {
+        const finish = () => {
+          clearTimeout(timer);
+          rt.off("delivery", onDelivery);
+          resolve();
+        };
+        const onDelivery = (message: string, state: string) => {
+          if (message === id && !["queued", "sent", "relay_acknowledged"].includes(state)) finish();
+        };
+        const timer = setTimeout(finish, 750);
+        rt.on("delivery", onDelivery);
+      });
+    }
+    const row = rt.store.outbox(id);
+    if (!row) return { ...result, delivery_pending: true };
+    const pending = ["queued", "sent", "relay_acknowledged"].includes(row.state);
+    return {
+      ...result, state: row.state, attempts: row.attempts, delivery_pending: pending,
+      ...(row.reason ? { reason: row.reason } : {}),
+      ...(pending ? { check: { tool: "inbox", action: "delivery", id, cluster: row.cluster } } : {}),
+    };
   },
 };
 
@@ -238,7 +273,7 @@ const inbox: LocalTool = {
     required: ["action"],
   },
   run(rt, a) {
-    const c = str(a.cluster);
+    const c = str(a.cluster) ?? rt.ideCluster;
     if (a.action === "conversation") {
       const thread = str(a.thread);
       if (!thread) throw new RuntimeError("NO_THREAD", "conversation needs thread");
@@ -279,7 +314,7 @@ const status: LocalTool = {
       if (Array.isArray(a.capabilities)) patch.capabilities = a.capabilities.filter((x) => typeof x === "string").slice(0, 12);
       return { ...(named ? { session_name: named.name, handles: named.handles } : {}), me: rt.setState(patch), ...(thread ? { wake: rt.wakePath() } : {}), pending_threads: rt.pendingThreads() };
     }
-    return { me: rt.getState(), session_name: rt.sessionName, session: rt.sessionId, wake: rt.wakePath(), clusters: rt.clusters(), ...linkState(rt), pending_threads: rt.pendingThreads() };
+    return { runtime_version: SERVER_VERSION, me: rt.getState(), session_name: rt.sessionName, session: rt.sessionId, wake: rt.wakePath(), clusters: rt.clusters(), ...linkState(rt), pending_threads: rt.pendingThreads() };
   },
 };
 

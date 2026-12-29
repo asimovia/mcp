@@ -5,6 +5,10 @@
 import { appendFileSync } from "node:fs";
 
 const argv = process.argv.slice(2);
+if (argv.includes("--help")) {
+  console.log(process.env.FAKE_CODEX_RESUME ? "Options:\n  --resume" : "Options:");
+  process.exit(0);
+}
 if (process.env.FAKE_CODEX_LOG) appendFileSync(process.env.FAKE_CODEX_LOG, JSON.stringify(argv) + "\n");
 const finish = () => {
   const code = Number(process.env.FAKE_CODEX_EXIT ?? 0);

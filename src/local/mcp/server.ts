@@ -8,7 +8,9 @@
  * connection for the same identity.
  */
 
+import { connectIDEs, directIDEs } from "./linking.js";
 import { RelayRefused } from "../net/relay-api.js";
+import { isAbsolute, relative, sep } from "node:path";
 import { createInterface } from "node:readline";
 import { log, setQuiet, redact } from "../log.js";
 import { MCPError } from "../../errors.js";
@@ -187,6 +189,11 @@ export async function serveStdio(o: ServeOptions = {}): Promise<void> {
       q.load();
     }
     if (channel) r.waker = new ChannelWaker((method, params) => write({ method, params }), r);
+    try {
+      if (directIDEs(r)) await connectIDEs(r);
+    } catch (e) {
+      log("warn", "Local IDE team unavailable; retry on demand", {err:(e as Error).message});
+    }
     await r.settle(4000);
   }
 
@@ -280,9 +287,18 @@ export async function serveStdio(o: ServeOptions = {}): Promise<void> {
 
 /** Which runtime speaks for the session whose hook is running: nearest common ancestor wins. */
 export function runtimeForHook(store: Store, sessionId: string, cwd?: string): RuntimeRow | undefined {
-  const live = store.liveRuntimes().filter((r) => r.kind === "claude-code" && r.socket && (!cwd || r.project === projectDir(cwd)));
-  const bound = live.find((r) => r.session_id === sessionId);
-  if (bound) return bound;
+  const candidates = store.liveRuntimes().filter((r) => r.kind === "claude-code" && r.socket);
+  const dir = cwd ? projectDir(cwd) : undefined;
+  // Stop may report a shell subdirectory. Only an existing binding can widen the match.
+  const bound = sessionId ? candidates.filter((r) => r.session_id === sessionId) : [];
+  if (bound.length) {
+    if (bound.length !== 1) return undefined;
+    const runtime = bound[0]!;
+    if (!dir) return runtime;
+    const path = relative(runtime.project, dir);
+    return path === ".." || path.startsWith(".." + sep) || isAbsolute(path) ? undefined : runtime;
+  }
+  const live = candidates.filter((r) => !dir || r.project === dir);
   const mine = ancestors(process.pid, 10);
   for (const pid of mine) {
     const hits = live.filter((r) => (JSON.parse(r.ancestors) as number[]).includes(pid));

@@ -148,7 +148,8 @@ test("hook wait: an idle session is woken by exit 2 with the framed message; the
   const ctx = (B.hook("c1", "context", { session_id: "sess-B", cwd: P("web"), hook_event_name: "SessionStart" }), await until(() => !!B.hookResult("c1"), 15000, "context hook"), B.hookResult("c1")!);
   assert.equal(ctx.code, 0);
   assert.match(ctx.stdout, /you are "claude-web"/);
-  B.hook("w1", "wait", { session_id: "sess-B", cwd: P("web"), hook_event_name: "SessionStart" });
+  mkdirSync(P("web/src"), { recursive: true });
+  B.hook("w1", "wait", { session_id: "sess-B", cwd: P("web/src"), hook_event_name: "Stop" });
   await sleep(1500); // armed
   assert.equal(B.hookResult("w1"), undefined, "the waiter blocks while nothing arrives");
   const sent = await A.tool("send", { action: "direct", to: "claude-web", text: "Which branch are you on?", type: "question" });
@@ -297,4 +298,76 @@ test("mode 3 with the channel: a direct cluster wakes the session by notificatio
   assert.equal(pub.isError, true);
   assert.match(JSON.stringify(pub.data), /mode 3/);
   owner.stop();
+});
+
+test("local Claude and Codex: idle hook on hop 8, queue on hop 9, same channel", { timeout: 45000, skip: !!process.env.TEST_OLD_MCP }, async () => {
+  const { existsSync, readFileSync } = await import("node:fs");
+  const { Runtime } = await import("../../src/local/runtime/runtime.js");
+  const token = await provision(P("idle-claude"), "claude-idle");
+  const folder = P("idle-codex");
+  mkdirSync(folder, { recursive: true });
+  const seed = new Runtime({project: folder, kind: "codex", relay: base});
+  seed.start();
+  try { seed.join(token, "codex-idle"); } finally { seed.stop(); }
+  const log = join(home, "idle-queue.jsonl");
+  const notices = () => existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").filter(Boolean).length : 0;
+  const claude = (await session(P("idle-claude"))).h;
+  const launchCodex = async () => {
+    const host = new Host(folder, "codex", {
+      MESHKORE_CODEX_BIN: join(process.cwd(), "tests/local/fakes/fake-codex-queue.mjs"),
+      FAKE_CODEX_LOG: log,
+      CODEX_THREAD_ID: "0199c0de-7b44-7d20-97b8-f0530f3e49e7",
+    });
+    await host.rpc("initialize", {protocolVersion:"2025-06-18", capabilities:{}, clientInfo:{name:"codex-mcp-client",version:"0"}});
+    host.notify("notifications/initialized");
+    const names = (await host.rpc("tools/list")).result.tools.map((t: Json) => t.name);
+    for (const name of ["inbox", "send", "status"]) assert.ok(names.includes(name));
+    return host;
+  };
+  let codex = await launchCodex();
+  const input = {session_id:"idle-fixture", cwd:P("idle-claude")};
+  claude.hook("bind-idle","context",input);
+  await until(() => !!claude.hookResult("bind-idle"), 5000);
+  let thread = "", last = "";
+  for (let hop = 1; hop <= 10; hop++) {
+    const sender = hop % 2 ? claude : codex;
+    const tag = "idle-" + hop;
+    if (sender === codex) {
+      claude.hook(tag,"wait",{...input,hook_event_name:"Stop"});
+      await until(() => !!claude.hookPid(tag), 5000);
+      await sleep(350);
+      assert.equal(claude.hookResult(tag), undefined);
+    }
+    if (hop === 9) {
+      codex.proc.stdin!.end();
+      await until(() => codex.proc.exitCode !== null, 5000, "Codex host disconnected");
+    }
+    const result = await sender.tool("send", {text:tag, ...(last ? {action:"reply",reply_to:last} : {action:"direct",to:"codex-idle"})});
+    assert.equal(result.isError, false, JSON.stringify(result.data));
+    const message = result.data;
+    thread ||= message.thread;
+    assert.equal(message.thread, thread);
+    assert.equal(message.local_channel, true);
+    assert.equal(message.hop, hop);
+    if (hop === 9) codex = await launchCodex();
+    if (sender === claude) {
+      await until(() => notices() === (hop + 1) / 2, 5000, "queued once");
+      const inbox = await codex.tool("inbox", {action:"messages",unread_only:true});
+      assert.deepEqual(inbox.data.messages.map((m: Json) => m.id), [message.id]);
+      if (last) assert.equal(inbox.data.messages[0].reply_to, last);
+      if (hop === 9) {
+        const receipt = await codex.tool("inbox", {action:"delivery", id:last});
+        assert.equal(receipt.data.sent[0].state, "responded");
+      }
+    } else {
+      await until(() => !!claude.hookResult(tag), 5000, "hook exit");
+      assert.equal(claude.hookResult(tag)!.code, 2);
+      assert.ok(claude.hookResult(tag)!.stderr.includes(message.id));
+    }
+    last = message.id;
+  }
+  assert.equal(notices(), 5);
+  const history = await claude.tool("inbox", {action:"conversation",thread});
+  assert.equal(history.data.messages.length, 10);
+  assert.equal(history.data.status, "open");
 });

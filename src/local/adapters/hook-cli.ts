@@ -88,7 +88,7 @@ export async function hookMain(sub: string): Promise<number> {
       return 1;
     }
     if (!session) return 0;
-    const deadline = Date.now() + Number(process.env.MESHKORE_WAIT_MAX_SECS || 23 * 3600) * 1000;
+    const deadline = Date.now() + Number(process.env.MESHKORE_WAIT_MAX_SECS || Infinity) * 1000;
     let r = await locate(store, input, 60_000);
     while (r && Date.now() < deadline) {
       const host = hostPid(r);

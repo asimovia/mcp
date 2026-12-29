@@ -6,12 +6,13 @@
  * tool argument. A dialog that cannot be shown, or that is closed, grants nothing; the result then
  * names the one line the person can run.
  */
-import { basename } from "node:path";
+import { lstatSync, readFileSync } from "node:fs";
+import { basename, join } from "node:path";
 import { chooseLocal, confirmLocal } from "../cli/dialog.js";
 import { RuntimeError } from "../runtime/runtime.js";
 import { findOpenTeam, teamKey } from "../runtime/open-teams.js";
 import { parseInvite } from "../protocol/invite.js";
-import { shortHash } from "../paths.js";
+import { stateDir, shortHash } from "../paths.js";
 import { LinkError, UNREADABLE, declineLinks, folderId, grantFor, linkFolder, linkFor, linkOn, linkTarget, linkWithout, linksDecided, parentChoice, readLinks, unlinkFolder, } from "../runtime/links.js";
 import { bringVisible } from "../adapters/codex-visible.js";
 import { bringCodex, broughtStanding, stopManagedUnder } from "../adapters/codex-bring.js";
@@ -42,6 +43,35 @@ const WORDS = {
 };
 export const describeLink = (l) => ({ folder: l.path, auto_join: l.autoJoin, codex: WORDS[l.bring] });
 /** Sessions that left their team in this process: a linked project is not put back in it behind the person. */
+// Operator-owned opt-in, independent of folder grants, project files and tool arguments.
+export function directIDEs(rt) {
+    if (rt.only || !["codex", "claude-code"].includes(rt.kind))
+        return false;
+    const file = join(stateDir(), "local-ides.enabled");
+    const st = lstatSync(file, { throwIfNoEntry: false });
+    return !!st && st.isFile() && st.nlink === 1 && (!process.getuid || (st.uid === process.getuid() && !(st.mode & 0o077)))
+        && readFileSync(file, "utf8").trim() === "codex+claude-code";
+}
+export async function connectIDEs(rt) {
+    const name = "meshkore-local-ides";
+    const existing = findOpenTeam("direct", name);
+    if (existing)
+        rt.adopt(parseInvite(existing).cluster, "direct");
+    let result;
+    try {
+        result = await rt.openTeam(name, undefined, "direct", true);
+    }
+    catch (e) {
+        if (!(e instanceof RuntimeError && e.code === "NAME_TAKEN"))
+            throw e;
+        const invite = findOpenTeam("direct", name);
+        if (invite)
+            rt.adopt(parseInvite(invite).cluster, "direct");
+        result = await rt.openTeam(name, rt.defaultAgentName() + "-" + shortHash(rt.project, 8), "direct", true);
+    }
+    rt.ideCluster = result.cluster;
+    return result;
+}
 const left = new WeakSet();
 export function leftTeam(rt) {
     left.add(rt);
@@ -230,6 +260,10 @@ export function projectTeam(project) {
  * computer (direct mode). Outside a linked folder, or without `autoJoin`: nothing.
  */
 export async function ensureTeam(rt) {
+    if (!left.has(rt) && !rt.ideCluster && directIDEs(rt)) {
+        await connectIDEs(rt);
+        return undefined;
+    }
     if (rt.members.size || rt.only || left.has(rt) || !linkFor(rt.project)?.autoJoin)
         return undefined;
     const { key, display } = projectTeam(rt.project);

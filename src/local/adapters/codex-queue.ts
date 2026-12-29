@@ -66,9 +66,10 @@ export function queueNotice(peers: string[], count: number): string | null {
   const names = [...new Set(peers)].filter((p) => NAME.test(p));
   if (!names.length) return null;
   const who = names.slice(0, 3).join(", ") + (names.length > 3 ? ` and ${names.length - 3} more` : "");
-  return count > 1
-    ? `MeshKore: ${count} new messages from ${who}. Read them with the MeshKore inbox tool and answer with send (action reply).`
-    : `MeshKore: new message from ${who}. Read it with the MeshKore inbox tool and answer with send (action reply).`;
+  const label = count > 1
+    ? `MeshKore: ${count} new messages from ${who}.`
+    : `MeshKore: new message from ${who}.`;
+  return label + " Check MeshKore inbox (action messages, unread_only true). Reply once per pending request with send (action reply). If already handled, do nothing.";
 }
 
 export { CODEX_APP_BINARIES };
@@ -155,7 +156,7 @@ function run(bin: string, args: string[], timeoutMs: number): Promise<{ ok: bool
       if (done) return;
       done = true;
       clearTimeout(t);
-      resolve({ ok, why, out: out.trim().split("\n")[0]?.slice(0, 200) ?? "" });
+      resolve({ ok, why, out: args.includes("--help") ? out : out.trim().split("\n")[0]?.slice(0, 200) ?? "" });
     };
     const child = spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
     const t = setTimeout(() => {
@@ -237,6 +238,7 @@ export class CodexQueueWaker implements Waker {
   lastOutput = "";
   private bin: CodexBin | null = null;
   private binAt = 0;
+  private resumeSupported?: boolean;
   /** What each membership has stored, so the row is written only when it changes. */
   private stored = new Map<string, string>();
   private timeoutMs: number;
@@ -290,7 +292,6 @@ export class CodexQueueWaker implements Waker {
   observe(meta: unknown): void {
     const id = threadFromMeta(meta);
     if (!id) return;
-    this.metaAt = Date.now();
     // One process serves one conversation and the sub-agents it spawns, and each names its own thread. The
     // conversation is the thread that called first: a later, different id is a sub-agent's, which cannot be
     // woken from outside. It is kept aside, and used only if the first one turns out not to take a notice.
@@ -298,6 +299,7 @@ export class CodexQueueWaker implements Waker {
       this.other = id;
       return;
     }
+    this.metaAt = Date.now();
     this.metaThread = id;
     this.setThread(id, "client");
     this.persist();
@@ -377,7 +379,18 @@ export class CodexQueueWaker implements Waker {
     const notice = queueNotice(batch.items.map((i) => i.peer), batch.items.length);
     if (!thread || !bin || !notice) return false;
     this.persist();
-    const r = await run(bin, ["queue", "--thread", thread, "--message", notice], this.timeoutMs);
+    // Only the thread identified by this client may be resumed. Never steer or
+    // submit twice: queue can succeed even when its resume attempt fails.
+    const args = ["queue", "--thread", thread, "--message", notice];
+    if (thread === this.metaThread) {
+      if (this.resumeSupported === undefined) {
+        const help = await run(bin, ["queue", "--help"], Math.min(2000, this.timeoutMs));
+        this.resumeSupported = help.ok && /^\s*--resume(?:\s|$)/m.test(help.out);
+      }
+      if (this.thread !== thread || !batch.items.some(i => this.rt.store.inboxRow(i.cluster, i.agent, i.id)?.surfaced_at === null)) return false;
+      if (this.resumeSupported) args.push("--resume");
+    }
+    const r = await run(bin, args, this.timeoutMs);
     if (r.ok) {
       this.lastError = null;
       this.lastOutput = r.out;

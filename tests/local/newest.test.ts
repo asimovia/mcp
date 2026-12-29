@@ -92,3 +92,20 @@ test("on start the server hands over, once, with the same arguments", () => {
   // The one handed over to does not look again.
   assert.equal(run({ MESHKORE_HANDED_OVER: "1" }).stdout, "served old");
 });
+
+test("the same installed update is announced only once", async () => {
+  const root = cache("0.0.1", "99.0.0");
+  const path = entry(root, "0.0.1");
+  const mod = new URL("../../src/local/cli/newest.ts", import.meta.url).href;
+  writeFileSync(path, `import { staleNotice } from ${JSON.stringify(mod)};
+    const now = Date.now();
+    const first = staleNotice(), second = staleNotice();
+    Date.now = () => now + 65000;
+    console.log(JSON.stringify([first, second, staleNotice()]));`);
+  const result = spawnSync(process.execPath, ["--import", "tsx", path], { encoding: "utf8" });
+  assert.equal(result.status, 0, result.stderr);
+  const [first, second, later] = JSON.parse(result.stdout);
+  assert.match(first, /99\.0\.0/);
+  assert.equal(second, "");
+  assert.equal(later, "");
+});

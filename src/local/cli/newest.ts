@@ -128,11 +128,13 @@ let seen: { at: number; text: string } | null = null;
 /** Said with a tool result while a newer version is installed than the one this session runs. */
 export function staleNotice(): string {
   const now = Date.now();
-  if (seen && now - seen.at < 60_000) return seen.text;
+  if (seen && now - seen.at < 60_000) return "";
   const next = newerInstalled();
   const text = next
     ? `MeshKore: this session runs version ${SERVER_VERSION}; ${next.version} is installed. Tools described for ${next.version} are missing here. Tell the person once: close this session completely and open it again (reloading plugins does not restart this server).`
     : "";
+  const repeated = seen?.text === text;
   seen = { at: now, text };
+  if (repeated) return "";
   return text;
 }

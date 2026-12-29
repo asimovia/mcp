@@ -50,6 +50,7 @@ export function instructions(rt: Runtime): string {
     return lines.join("\n");
   }
   const lines: string[] = ["MeshKore collaboration: this session can talk to peer coding agents in private clusters."];
+  if (rt.ideCluster) lines.push("Local Codex and Claude Code are linked on this computer. Use cluster members and send directly. No invite or join needed. Other teams require an explicit cluster.");
   if (!rt.members.size) {
     lines.push(linkFor(rt.project)?.autoJoin ? LINKED_NO_TEAM : UNLINKED_NO_TEAM);
   }
@@ -84,7 +85,7 @@ export function nameReminder(rt: Runtime): string {
 export function updatesBlock(rt: Runtime): string {
   const d = rt.drain();
   const parts: string[] = [];
-  if (d.notices.length) parts.push("Notices for the person:\n" + d.notices.map((n) => `- ${n}`).join("\n"));
+  if (d.notices.length) parts.push("Notices for the person:\n" + [...new Set(d.notices)].map((n) => `- ${n}`).join("\n"));
   if (d.roster.length) parts.push("Team changes: " + d.roster.join("; ") + ".");
   if (d.messages.length) parts.push(`Peer messages (${d.messages.length}${d.more ? `, ${d.more} more in inbox` : ""}):\n\n` + d.messages.join("\n\n"));
   return parts.length ? "MeshKore updates\n" + parts.join("\n\n") : "";

@@ -143,11 +143,14 @@ let seen = null;
 export function staleNotice() {
     const now = Date.now();
     if (seen && now - seen.at < 60_000)
-        return seen.text;
+        return "";
     const next = newerInstalled();
     const text = next
         ? `MeshKore: this session runs version ${SERVER_VERSION}; ${next.version} is installed. Tools described for ${next.version} are missing here. Tell the person once: close this session completely and open it again (reloading plugins does not restart this server).`
         : "";
+    const repeated = seen?.text === text;
     seen = { at: now, text };
+    if (repeated)
+        return "";
     return text;
 }

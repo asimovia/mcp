@@ -1,6 +1,6 @@
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { mkdirSync } from "node:fs";
 import { FAST, isolate, sleep, until } from "./helpers.js";
 const home = isolate();
@@ -361,4 +361,148 @@ test("disconnect refuses to overwrite user edits and keeps backups for recovery"
   await disconnect(opts);
   assert.equal(readFileSync(file,"utf8"), original);
   assert.equal(existsSync(join(path,".claude","settings.local.json")),false);
+});
+
+test("linked local IDEs keep one channel across projects, idle, offline and restart", { timeout: 60000 }, async () => {
+  const file = join(home, "linked.sqlite");
+  const pa = project("server"), pb = project("widgets");
+  const start = (project: string, kind: string) => rt({ project, kind, store: new Store(file),
+    limits: { hopLimit: 3, cooldownMs: 60000, activationsPerHourPeer: 1, activationsPerHourSession: 1, sendsPerMinutePeer: 2 } });
+  let a = start(pa, "claude-code"), b = start(pb, "codex");
+  const { invite, cluster } = await a.createCluster("team", "claude-server");
+  b.join(invite, "codex-widgets");
+  const ready = () => until(() => a.peersOf().some(p => p.secure) && b.peersOf().some(p => p.secure), 5000, "discovery");
+  await ready();
+  let wakes = [wakerFor(a), wakerFor(b)];
+  let thread = "", last = "";
+  for (let i = 1; i <= 14; i++) {
+    if (i === 9) {
+      assert.equal(wakes.flat().length, 8);
+      b.stop(); b.store.close();
+      await until(() => a.peersOf().length === 0, 4000, "offline");
+    }
+    const from = i % 2 ? a : b;
+    const sent = from.send(i % 3 === 1 || i === 9 ? { to: i === 1 ? "codex:" + basename(pb) : i === 4 ? "claude:" + basename(pa) : i % 2 ? "codex-widgets" : "claude-server", text: String(i) } :
+      { reply_to: last, text: String(i) });
+    assert.equal(sent.local_channel, true);
+    thread ||= String(sent.thread);
+    assert.equal(sent.thread, thread);
+    last = String(sent.id);
+    if (i === 9) {
+      assert.equal(sent.state, "queued");
+      a.stop(); a.store.close();
+      await sleep(350);
+      a = start(pa, "claude-code"); b = start(pb, "codex");
+      wakes = [wakerFor(a), wakerFor(b)];
+      await ready();
+    }
+    await until(() => outState(i % 2 ? a : b, last) === "accepted_by_session", 4000, "receipt " + i);
+  }
+  assert.equal(wakes.flat().length, 6);
+  assert.equal((a.conversation({ thread }).messages as unknown[]).length, 14);
+  assert.equal((b.conversation({ thread }).messages as unknown[]).length, 14);
+  assert.equal(a.store.all("SELECT * FROM local_channels").length, 1);
+  assert.throws(() => a.send({to:"codex:missing",text:"wrong project"}), /No connected/);
+  a.store.purge(-10);
+  assert.equal((a.conversation({ thread }).messages as unknown[]).length, 14);
+  a.store.setTrust(cluster,"codex-widgets","observe");
+  assert.throws(() => a.send({to:"codex-widgets",text:"blocked"}), /trust level/);
+  assert.equal(a.store.threadStatus(cluster, "claude-server", thread), "open");
+});
+
+test("project selectors reject ambiguous local targets and preserve full handle routing", async () => {
+  const file = join(home, "multi.sqlite");
+  const shared = project("shared");
+  const a = rt({ project: project("review"), kind: "codex", store: new Store(file) });
+  const { invite } = await a.createCluster("multi", "review");
+  const b = rt({ project: shared, kind: "claude-code", store: new Store(file) });
+  b.join(invite, "one");
+  const other = join(project("second"), basename(shared));
+  mkdirSync(other);
+  const c = rt({ project: other, kind: "claude-code", store: new Store(file) });
+  c.join(invite, "two");
+  await until(() => a.peersOf().filter(p => p.secure).length === 2, 4000, "two local peers");
+  assert.throws(() => a.send({to:"claude:"+basename(shared), text:"ambiguous"}), /Choose a full handle/);
+  const x = a.send({to:"one",text:"first"}), y = a.send({to:"two",text:"second"});
+  assert.notEqual(x.thread, y.thread);
+  assert.equal(a.send({to:"one",text:"again"}).thread, x.thread);
+  await until(() => b.clusters()[0]?.unread === 2 && c.clusters()[0]?.unread === 1);
+});
+
+test("separate local stores retain remote limits and cannot claim locality by client name", async () => {
+  const {a,b} = await pair({limitsA:{sendsPerMinutePeer:1}});
+  await until(() => a.peersOf().some(p=>p.secure));
+  assert.equal(a.send({to:"codex-web",text:"one"}).local_channel, false);
+  assert.throws(() => a.send({to:"codex-web",text:"two"}), /budget exhausted/);
+  assert.equal(a.store.all("SELECT * FROM local_channels").length, 0);
+  assert.equal(b.store.all("SELECT * FROM local_channels").length, 0);
+});
+
+for (const fallback of [false, true]) test(`an old local limit refusal can be answered ${fallback ? "after" : "without"} a direct fallback`, async () => {
+  const file = join(home, `legacy-limit-${fallback}.sqlite`);
+  const a = rt({ project: project("alpha"), kind: "codex", store: new Store(file) });
+  const b = rt({ project: project("beta"), kind: "claude-code", store: new Store(file), limits: { hopLimit: 8 } });
+  const { invite, cluster } = await a.createCluster("upgrade", "alpha");
+  b.join(invite, "beta");
+  await until(() => a.peersOf().some(p => p.secure) && b.peersOf().some(p => p.secure));
+  // Simulate an earlier sender that has no persistent channel feature.
+  const member = a.members.get(cluster)!;
+  a.store.setTrust(cluster, "beta", "communicate");
+  member.isPrivate = false;
+  let old = a.send({to:"beta", text:"old request"});
+  for (let hop = 2; hop <= 8; hop++) {
+    await until(() => outState(a, String(old.id)) === "received_by_runtime");
+    b.inbox({unread_only:true});
+    const args = {to:"beta", thread:String(old.thread), text:"request " + hop};
+    if (hop === 8 && !fallback) {
+      const { runLocalTool } = await import("../../src/local/mcp/server.js");
+      const result = await runLocalTool(a, "send", {action:"direct", ...args});
+      old = JSON.parse(result.content[0]!.text);
+      assert.ok(Number(old.attempts) >= 1);
+      if (old.state === "failed") {
+        assert.equal(old.reason, "refused:limit");
+        assert.equal(old.delivery_pending, false);
+        assert.match(JSON.stringify(result.content.slice(1)), /refused:limit, attempts=/);
+      } else {
+        assert.equal(old.delivery_pending, true);
+        assert.equal((old.check as {id: string}).id, old.id);
+      }
+    } else old = a.send(args);
+  }
+  assert.equal(old.hop, 8);
+  await until(() => outState(a, String(old.id)) === "failed");
+  assert.equal(a.delivery({ id: String(old.id) })[0]?.reason, "refused:limit");
+  assert.match(String(b.inbox({unread_only:true})[0]?.note), /did not wake/);
+  if (fallback || old.delivery_pending) {
+    const { runLocalTool } = await import("../../src/local/mcp/server.js");
+    const status = () => runLocalTool(a, "status", {action:"get"});
+    assert.match(JSON.stringify((await status()).content.slice(1)), /refused:limit, attempts=/);
+    assert.doesNotMatch(JSON.stringify((await status()).content.slice(1)), /refused:limit, attempts=/);
+  }
+  member.isPrivate = true;
+  let fallbackThread;
+  if (fallback) {
+    // A same-direction retry has its own receipt, even with identical text.
+    const retry = a.send({to:"beta", text:"request 8"});
+    assert.notEqual(retry.id, old.id);
+    await until(() => outState(a, String(retry.id)) === "received_by_runtime");
+    assert.equal(b.inbox({unread_only:true})[0]?.id, retry.id);
+    assert.equal(outState(a, String(old.id)), "failed");
+    assert.equal(a.delivery({id:String(old.id)})[0]?.reason, "refused:limit");
+    const direct = b.send({to:"alpha", text:"reconnected"});
+    assert.equal(direct.thread, retry.thread);
+    await until(() => a.hasPendingWake());
+    assert.equal(a.inbox({unread_only:true})[0]?.id, direct.id);
+    assert.equal(outState(a, String(old.id)), "failed", "unrelated direct cannot acknowledge a request");
+    fallbackThread = direct.thread;
+  }
+  const answer = b.send({reply_to: String(old.id), text:"answer"});
+  if (fallback) assert.equal(answer.thread, fallbackThread);
+  await until(() => a.hasPendingWake());
+  assert.equal(a.inbox({unread_only:true})[0]?.reply_to, old.id);
+  assert.equal(outState(a, String(old.id)), "responded");
+  assert.equal(a.delivery({id:String(old.id)})[0]?.reason, undefined);
+  assert.equal(a.send({to:"beta",text:"more"}).thread, answer.thread);
+  b.store.setTrust(cluster,"alpha","observe");
+  assert.throws(() => b.send({reply_to: String(old.id), text:"blocked"}));
 });

@@ -25,7 +25,7 @@ type Q = InstanceType<typeof CodexQueueWaker>;
 const FAKE = join(process.cwd(), "tests/local/fakes/fake-codex-queue.mjs");
 const THREAD = "0199c0de-7b44-7d20-97b8-f0530f3e49e7";
 const OTHER = "0199c0de-7b44-7d20-97b8-000000000002";
-const NOTICE = "MeshKore: new message from claude-api. Read it with the MeshKore inbox tool and answer with send (action reply).";
+const NOTICE = "MeshKore: new message from claude-api. Check MeshKore inbox (action messages, unread_only true). Reply once per pending request with send (action reply). If already handled, do nothing.";
 
 const relay = new FakeRelay();
 const base = await relay.start();
@@ -218,7 +218,7 @@ test("shell metacharacters and newlines in a message or a handle never reach arg
   assert.match(b.drain().messages[0] ?? "", /touch \/tmp\/pwned/, "the text itself is in the framed inbox message");
   // A handle that is not a handle is never written into a notice.
   assert.equal(queueNotice(["a; rm -rf /", "x\ny", "--message", "$(id)", ""], 5), null);
-  assert.equal(queueNotice(["a; rm -rf /", "ok-peer", "x\ny"], 3), "MeshKore: 3 new messages from ok-peer. Read them with the MeshKore inbox tool and answer with send (action reply).");
+  assert.equal(queueNotice(["a; rm -rf /", "ok-peer", "x\ny"], 3), "MeshKore: 3 new messages from ok-peer. Check MeshKore inbox (action messages, unread_only true). Reply once per pending request with send (action reply). If already handled, do nothing.");
   assert.equal(await q.deliver({ text: "ignored", items: [{ cluster: "c", agent: "codex-web", id: "m1", peer: "evil; touch x\n", thread: "t" }] }), false);
   assert.equal(runs(log).length, 1, "nothing was spawned for an invalid handle");
   for (const argv of runs(log)) assert.ok(argv.every((x) => !/[\n`$;|&]/.test(x)), JSON.stringify(argv));
@@ -328,6 +328,7 @@ test("stdio server for Codex: the thread id is taken from the tool call's _meta,
   assert.match((await h.tool("status", { action: "get" })).data.wake, /^next turn \(no Codex thread id yet/);
   const st = await h.tool("status", { action: "get" }, { threadId: THREAD, "x-codex-turn-metadata": { thread_id: THREAD, session_id: THREAD } });
   assert.match(st.data.wake, /^queue \(codex queue · thread 0199c0de, given by the Codex client/);
+  assert.equal(st.data.runtime_version, init.result.serverInfo.version);
   assert.equal(st.data.session, THREAD);
   assert.match((await h.tool("cluster", { action: "status" })).data.wake, /^queue /);
   await until(() => peer.peersOf().some((p) => p.secure), 6000, "discovery");
@@ -378,4 +379,27 @@ test("with the launcher the app-server waker wins: the stdio server proxies and 
   await sleep(500);
   assert.equal(runs(log).length, 0);
   assert.equal(fake.calls.filter((c) => c.method === "turn/start").length, 1);
+});
+
+test("busy Codex reads two requests before the queued notice runs, no second response", async () => {
+  const log = logFile();
+  const { a, b, q } = await pair();
+  q.observe({ threadId: THREAD });
+  process.env.FAKE_CODEX_RESUME = "1";
+  try {
+    const first = a.send({ to: "codex-web", text: "first", type: "question" });
+    await until(() => runs(log).length === 1, 4000, "queued");
+    assert.deepEqual(runs(log)[0], ["queue", "--thread", THREAD, "--message", NOTICE, "--resume"]);
+    const second = a.send({ to: "codex-web", text: "second", type: "question" });
+    await until(() => b.clusters()[0]?.unread === 2, 4000, "both pending");
+    const pending = b.inbox({ unread_only: true });
+    assert.equal(pending.length, 2);
+    for (const msg of pending) b.send({ reply_to: String(msg.id), text: "done" });
+    await until(() => [first, second].every(s => outState(a, String(s.id)) === "responded"), 4000, "correlated replies");
+    assert.deepEqual(b.inbox({ unread_only: true }), []);
+    assert.equal(a.inbox({ unread_only: true }).length, 2);
+    assert.equal(runs(log).length, 1);
+  } finally {
+    delete process.env.FAKE_CODEX_RESUME;
+  }
 });

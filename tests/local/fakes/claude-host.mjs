@@ -10,7 +10,7 @@ import { createInterface } from "node:readline";
 
 const [cmd, ...args] = JSON.parse(process.env.FAKE_HOST_CMD);
 const emit = (o) => process.stdout.write(JSON.stringify(o) + "\n");
-const server = spawn(cmd, args, { stdio: ["pipe", "pipe", "inherit"] });
+const server = spawn(cmd, process.env.TEST_OLD_MCP ? [process.env.TEST_OLD_MCP] : args, { stdio: ["pipe", "pipe", "inherit"] });
 createInterface({ input: server.stdout }).on("line", (l) => {
   try { emit({ src: "mcp", msg: JSON.parse(l) }); } catch { /* not JSON */ }
 });
