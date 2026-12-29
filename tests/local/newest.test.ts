@@ -1,8 +1,8 @@
 /** A session opened before an update: the server hands over to the newest version installed beside it. */
-import { test } from "node:test";
+import { after, test } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 
@@ -10,7 +10,10 @@ const { isNewer, newerInstalled } = await import("../../src/local/cli/newest.js"
 
 /** A plugin manager's cache: plugins/cache/<marketplace>/<plugin>/<version>, each version with its manifest. */
 function cache(...versions: string[]): string {
-  const root = join(realpathSync(mkdtempSync(join(tmpdir(), "mk-newest-"))), "plugins", "cache", "meshkore", "meshkore");
+  // Linux /tmp is world-writable. The real handover checks every ancestor.
+  const fixture = realpathSync(mkdtempSync(join(homedir(), "mk-newest-")));
+  after(() => rmSync(fixture, { recursive: true, force: true }));
+  const root = join(fixture, "plugins", "cache", "meshkore", "meshkore");
   mkdirSync(root, { recursive: true });
   for (const v of versions) {
     mkdirSync(join(root, v, "server", "lib"), { recursive: true });
