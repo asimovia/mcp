@@ -3,9 +3,6 @@
  *
  * The client starts it, so it lives exactly as long as the session: it holds
  * the runtime (cluster links, durable inbox and outbox) for that session.
- * When a launcher already runs the runtime for this project and client (the
- * Codex adapter), it proxies tool calls to it instead of opening a second
- * connection for the same identity.
  */
 
 import { connectIDEs, directIDEs } from "./linking.js";
@@ -17,7 +14,7 @@ import { MCPError } from "../../errors.js";
 import { SERVER_VERSION } from "../../config.js";
 import { staleNotice } from "../cli/newest.js";
 import { Runtime, RuntimeError, controlSocketFor, ancestors, type WakeBatch, type Waker } from "../runtime/runtime.js";
-import { ControlServer, call } from "../runtime/control.js";
+import { ControlServer } from "../runtime/control.js";
 import { HookWaker } from "../adapters/claude-hook.js";
 import { CodexQueueWaker } from "../adapters/codex-queue.js";
 import { Store, type RuntimeRow } from "../store/db.js";
@@ -123,14 +120,8 @@ export function attachControl(r: Runtime, ctl: ControlServer): void {
   });
 }
 
-/** A live launcher that already speaks for this project and client. */
-export function findLauncher(store: Store, project: string, kind: string): RuntimeRow | undefined {
-  const instance = process.env.MESHKORE_LAUNCHER;
-  if (!instance) return undefined;
-  return store.liveRuntimes().find((r) => r.instance === instance && r.role === "launcher" && r.project === project && r.kind === kind && r.pid !== process.pid);
-}
-
 export interface ServeOptions {
+  host?: ReturnType<typeof hostChain>;
   channel?: boolean;
   input?: NodeJS.ReadableStream;
   output?: NodeJS.WritableStream;
@@ -144,19 +135,17 @@ export async function serveStdio(o: ServeOptions = {}): Promise<void> {
   const project = projectDir();
   const store = new Store();
 
-  const launcher = findLauncher(store, project, kind);
-  if (process.env.MESHKORE_LAUNCHER && !launcher) throw new Error("The associated launcher is unavailable");
   let rt: Runtime | null = null;
   let ctl: ControlServer | null = null;
   let hook: HookWaker | null = null;
   let queue: CodexQueueWaker | null = null;
   const channel = !!o.channel && kind === "claude-code";
   // A run with no window joins no team: no runtime, no stored membership taken back, no folder link applied.
-  const why = launcher ? null : hiddenHost(process.env, hostChain());
+  const why = hiddenHost(process.env, o.host ?? hostChain());
   const hidden = why ? NO_WINDOW(why) : null;
   if (why) log("warn", "host has no window: teams are off for this run", { why, kind });
 
-  if (!launcher && !hidden) {
+  if (!hidden) {
     // Claude Code gives its session id to the servers it starts (measured, not documented): a resumed
     // session then connects under its own name at once. The hooks confirm it, or correct it after /clear.
     const session = kind === "claude-code" ? process.env.CLAUDE_CODE_SESSION_ID?.trim() : undefined;
@@ -179,7 +168,7 @@ export async function serveStdio(o: ServeOptions = {}): Promise<void> {
       ctl = null;
     }
     r.start(ctl ? socket : "", "mcp");
-    // Codex without the launcher (with it, this process only proxies and the app-server waker wakes):
+    // Desktop Codex receives
     // a notice through `codex queue`, once the thread id is known.
     if (kind === "codex") {
       const q = new CodexQueueWaker(r);
@@ -197,7 +186,7 @@ export async function serveStdio(o: ServeOptions = {}): Promise<void> {
     await r.settle(4000);
   }
 
-  const proxy = launcher ? launcher.socket : null;
+
   const shutdown = (): void => {
     hook?.close();
     ctl?.close();
@@ -238,7 +227,7 @@ export async function serveStdio(o: ServeOptions = {}): Promise<void> {
     switch (m.method) {
       case "initialize": {
         const asked = typeof params.protocolVersion === "string" ? params.protocolVersion : "";
-        const text = hidden ?? (proxy ? (await call<{ text: string }>(proxy, "/instructions")).text : instructions(rt as Runtime));
+        const text = hidden ?? instructions(rt as Runtime);
         return write({
           id,
           result: {
@@ -268,7 +257,7 @@ export async function serveStdio(o: ServeOptions = {}): Promise<void> {
           if (HOSTED_NAMES.has(name)) return write({ id, result: await callHosted(name, args) });
           return write({ id, result: { content: [{ type: "text", text: JSON.stringify({ error: { code: "NO_WINDOW", message: hidden } }) }], isError: true } });
         }
-        const result = proxy ? await call(proxy, "/tool", { name, arguments: args }, 60_000) : await runLocalTool(rt as Runtime, name, args);
+        const result = await runLocalTool(rt as Runtime, name, args);
         queue?.persist();
         return write({ id, result });
       }
@@ -276,7 +265,7 @@ export async function serveStdio(o: ServeOptions = {}): Promise<void> {
         return write({ id, result: { resources: [{ uri: "meshkore://roster", name: "MeshKore team roster", mimeType: "text/plain" }] } });
       case "resources/read": {
         if (params.uri !== "meshkore://roster") return write({ id, error: { code: -32602, message: "unknown resource" } });
-        const text = hidden ?? (proxy ? (await call<{ text: string }>(proxy, "/instructions")).text : instructions(rt as Runtime));
+        const text = hidden ?? instructions(rt as Runtime);
         return write({ id, result: { contents: [{ uri: "meshkore://roster", mimeType: "text/plain", text }] } });
       }
       default:

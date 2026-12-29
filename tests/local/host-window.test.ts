@@ -1,8 +1,4 @@
-/**
- * A run with no window joins no team (AC-54): print-mode and SDK-driven Claude Code, non-interactive
- * Codex, and a server an agent started from its own shell are recognised from the environment and
- * the process's ancestors; a session in an application or a terminal is not.
- */
+// Team membership requires a native desktop host.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -16,15 +12,21 @@ const { toolDefinitions } = await import("../../src/local/mcp/tools.js");
 const node = { exe: "/usr/local/bin/node", args: "node server.mjs" };
 const plugin = { MESHKORE_KIND: "claude-code" };
 
-test("a session in its application or a terminal has a window", () => {
-  const desktop = { exe: "/Applications/X/claude.app/Contents/MacOS/claude", args: "/Applications/X/claude --output-format stream-json --input-format stream-json --permission-prompt-tool=stdio" };
-  assert.equal(hiddenHost({ ...plugin, CLAUDE_CODE_ENTRYPOINT: "claude-desktop" }, [desktop]), null);
-  assert.equal(hiddenHost({ ...plugin, CLAUDE_CODE_ENTRYPOINT: "cli" }, [{ exe: "claude", args: "claude --resume abc" }, { exe: "-zsh", args: "-zsh" }]), null);
-  const app = { exe: "/Applications/Y.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex", args: "codex -c a=b app-server --analytics-default-enabled" };
-  assert.equal(hiddenHost({ MESHKORE_KIND: "codex" }, [node, { exe: "npm exec meshkore", args: "npm exec meshkore" }, app]), null);
-  // The same Codex with no kind configured, started by the client itself through npx: still its own server.
-  assert.equal(hiddenHost({}, [node, { exe: "npm exec meshkore", args: "npm exec meshkore" }, app]), null);
-  assert.equal(hiddenHost({}, []), null, "an unknown host is taken as visible");
+const claude = { exe: "/support/claude.app/Contents/MacOS/claude", args: "claude" };
+const desktop = { exe: "/Applications/Claude.app/Contents/MacOS/Claude", args: "Claude" };
+const codex = { exe: "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex", args: "codex app-server" };
+const chat = { exe: "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT", args: "ChatGPT" };
+test("only native desktop ancestry is admitted", () => {
+  const helper = { exe: "/Applications/ChatGPT.app/Contents/Frameworks/Codex Framework.framework/Versions/159.0/Helpers/Codex (Aperitif).app/Contents/MacOS/Codex (Aperitif)", args: "" };
+  assert.equal(hiddenHost(plugin,[node,claude,{exe:"disclaimer",args:""},desktop]),null);
+  assert.equal(hiddenHost({},[node,codex,helper,chat]),null);
+  assert.equal(hiddenHost({},[codex,chat]),null);
+  for (const chain of [[],[claude],[codex],[node,claude,{exe:"zsh",args:""},desktop],[codex,{exe:"sh",args:""},chat],[{exe:"claude",args:"claude --resume abc"},desktop]]) {
+    assert.ok(hiddenHost(plugin,chain));
+  }
+  for(const arg of ["--bg","--background","--headless","--remote-control"])
+    assert.ok(hiddenHost(plugin,[{...claude,args:"claude "+arg},desktop]));
+  assert.ok(hiddenHost({MESHKORE_LAUNCHER:"old"},[codex,chat]));
 });
 
 test("print mode, the SDK and non-interactive Codex have none", () => {
@@ -34,7 +36,7 @@ test("print mode, the SDK and non-interactive Codex have none", () => {
   assert.match(hiddenHost({ ...plugin, CLAUDE_CODE_ENTRYPOINT: "sdk-ts" }, [{ exe: "claude", args: "claude --output-format stream-json" }]) ?? "", /SDK/);
   assert.match(hiddenHost({ MESHKORE_KIND: "codex" }, [node, { exe: "codex", args: "codex exec --json do-it" }]) ?? "", /non-interactive/);
   // A word of the prompt is not an option of an interactive session's command line.
-  assert.equal(hiddenHost(plugin, [{ exe: "claude", args: "claude --resume print-exec" }]), null);
+  assert.equal(hiddenHost(plugin, [{ ...claude, args: "claude --resume print-exec" },desktop]), null);
 });
 
 test("a server an agent starts from its own shell has none", () => {

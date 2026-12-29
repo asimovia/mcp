@@ -196,7 +196,7 @@ export async function connect(a: Args): Promise<number> {
         out(`added the MCP server to ${cfg} (backed up)`);
       }
     }
-    out(`start: meshkore codex --project ${project}   (Codex with wake; standalone Codex requires separate MCP configuration)`);
+    out("Open the project in Codex Desktop.");
   }
   return 0;
 }

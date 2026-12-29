@@ -246,11 +246,12 @@ export async function bringVisible(rt: Runtime, o: { cluster?: string; model?: s
   if (!asked && standing && reserve(rt.store, project, true)) {
     const mine = rt.members.get(cluster);
     const state = rt.getState();
-        const name = peerTitle({ handle: mine?.agent ?? "", name: rt.sessionName ?? undefined, role: state.role, type: "x" }).replace(/ — [a-z_]+$/, "");
+    const name = "[Claude] " + peerTitle({ handle: mine?.agent ?? "", name: rt.sessionName ?? undefined, role: state.role, type: "x" }).replace(/^\[Remote\] /, "").replace(/ — [a-z_]+$/, "");
     rt.store.setKv(pendingKey(project), JSON.stringify({ ...pending, ...(adm.invite ? { invite: adm.invite, ...(adm.relay ? { relay: adm.relay } : {}) } : {}) }));
     const made = await createConversation(app, { cwd: project, model: o.model, name, context: "A teammate's session of this project opened this conversation through MeshKore, so the person can see the work here. Join the team with the MeshKore cluster tool (action join, no name and no invite), then wait for requests.", first: JOIN_PROMPT });
     const url = made ? threadLink("thread", made.thread) : null;
     if (made && url && (await openInBackground(url, app))) {
+      if (made.activate && !(await made.activate())) return { opened: true, visible: true, waiting_for_person: true, note: "The conversation opened but could not be notified. Ask the person to join the team in that Codex conversation." };
       const came = await awaited(rt, cluster, project, visibleLimits.startedWaitMs);
       const model = made.model ? ` It runs ${made.model}${o.model && made.model !== o.model ? ` (the model asked for, ${o.model}, is not one this Codex has: its default was used)` : ""}.` : "";
       if (came)

@@ -93,6 +93,8 @@ const cluster: LocalTool = {
     }
     switch (a.action) {
       case "bring": {
+        if ("headless" in a || "background" in a || "terminal" in a)
+          throw new RuntimeError("NO_WINDOWLESS", "Use a native desktop conversation. Nothing was started.");
         const client = str(a.client) ?? "codex";
         if (!(BRINGABLE as readonly string[]).includes(client))
           throw new RuntimeError(
@@ -102,7 +104,7 @@ const cluster: LocalTool = {
         const first = directIDEs(rt) ? undefined : await firstConnection(rt);
         const joined = await ensureTeam(rt);
         // The team first (refused before any question when there is none), then the person's grant, then the start.
-        return noted(await bringIn(rt, { cluster: str(a.cluster), model: str(a.model), headless: a.headless === true }), joined, first);
+        return noted(await bringIn(rt, { cluster: str(a.cluster), model: str(a.model) }), joined, first);
       }
       case "dismiss":
         return dismissCodex(rt, { cluster: str(a.cluster), handle: str(a.handle) });

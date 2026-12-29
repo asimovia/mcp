@@ -8,14 +8,14 @@
  */
 import { lstatSync, readFileSync } from "node:fs";
 import { basename, join } from "node:path";
-import { chooseLocal, confirmLocal } from "../cli/dialog.js";
+import { chooseLocal } from "../cli/dialog.js";
 import { RuntimeError } from "../runtime/runtime.js";
 import { findOpenTeam, teamKey } from "../runtime/open-teams.js";
 import { parseInvite } from "../protocol/invite.js";
 import { stateDir, shortHash } from "../paths.js";
-import { LinkError, UNREADABLE, declineLinks, folderId, grantFor, linkFolder, linkFor, linkOn, linkTarget, linkWithout, linksDecided, parentChoice, readLinks, unlinkFolder, } from "../runtime/links.js";
+import { LinkError, declineLinks, folderId, grantFor, linkFolder, linkFor, linkOn, linkTarget, linkWithout, linksDecided, parentChoice, readLinks, unlinkFolder, } from "../runtime/links.js";
 import { bringVisible } from "../adapters/codex-visible.js";
-import { bringCodex, broughtStanding, stopManagedUnder } from "../adapters/codex-bring.js";
+import { stopManagedUnder } from "../adapters/codex-bring.js";
 export const LINK_LINE = "The person can run this once per computer, in a terminal: `meshkore link <folder>` (Claude Code: /meshkore:link <folder>). Sessions under that folder then work together with no join step.";
 const NOT_NOW = "Not now";
 const THIS = "This project only";
@@ -300,69 +300,5 @@ export async function ensureTeam(rt) {
         throw e;
     }
 }
-/**
- * Whether this session may start a Codex with no window for `cluster` now, and what that Codex may
- * do. The person says yes to each such start in a local dialog that says it has no window,
- * whatever the linked folder's level; the level only bounds what the Codex may do ("edit": change
- * files inside the project; anything else: change none), and "no" refuses outright. No answer, or
- * no dialog on this machine: nothing starts.
- */
-export async function bringGrant(rt, cluster) {
-    const adm = rt.admission(cluster);
-    // The project as it is now, by path and by identity on disk: what the person is asked about is what is started in.
-    const folder = folderId(rt.project);
-    if (!folder)
-        throw new RuntimeError("PROJECT_GONE", "This project's folder could not be resolved, so nothing was started.");
-    // Read now, never from memory: a link removed a moment ago grants nothing.
-    const { link, rev, why } = grantFor(rt.project);
-    if (rev === UNREADABLE)
-        throw new RuntimeError("LINKS_UNAVAILABLE", unreadable(why));
-    if (link?.bring === "no")
-        throw new RuntimeError("NOT_ALLOWED", `The person linked this folder (${link.path}) without letting agents bring Codex in. Nothing was started. Tell the person; they can change it with /meshkore:link.`);
-    const local = adm.transport !== "relay";
-    // The linked folder's level bounds what it may do; it never stands for the person's yes to this start.
-    const profile = link?.bring === "edit" ? "edit" : "advise";
-    try {
-        await confirmLocal(`Let this session start a Codex with NO WINDOW for this project and bring it into its MeshKore team${local ? "" : " (a cloud team)"}?\n\n${folder.path}\n\n` +
-            "It runs in the background: its conversation is not shown in the Codex application. " +
-            (profile === "edit" ? "Codex may change files inside this folder, and nowhere else." : "Codex cannot change any file.") +
-            ` ${READS} It approves nothing for anyone.`);
-    }
-    catch {
-        throw new RuntimeError("NOT_CONFIRMED", "A Codex with no window is started only with the person's yes in a local dialog, for each start, and it was not given (closed, or no dialog on this machine). Nothing was started. Tell the person; do not start Codex another way. Without headless, bring opens Codex in its application instead.");
-    }
-    // The answer holds for the grant and the folder as they were when the question was asked: the start is refused if either changed since.
-    return { profile, rev, folder };
-}
-const unreadable = (why) => `What the person allows in this folder cannot be established on this computer, so nothing was started. ${why ?? ""} Tell the person; do not start Codex another way.`;
-/**
- * `cluster bring`. By default Codex is brought in where the person sees it (its application). A
- * Codex with no window is started only when the call asks for one (`headless`), under the rules
- * below. Using the one already there starts nothing, so nothing is asked; but that is a
- * claim to reuse only. If it is gone by the time the claim is made, the session goes back through
- * the person's grant before anything is started.
- */
-/** Off in every shipped path; the tests of the windowless worker turn it on in their own process. */
-export const windowless = { allowed: false };
-export async function bringIn(rt, o) {
-    if (!o.headless)
-        return bringVisible(rt, o);
-    // No tool call starts an agent the person cannot see. The windowless worker stays behind this switch for its own tests.
-    if (!windowless.allowed)
-        throw new RuntimeError("NO_WINDOWLESS", "Codex is brought in only where the person sees it: its application. A Codex with no window is not started. Call bring without headless.");
-    if (broughtStanding(rt, o.cluster)) {
-        const { link, rev, why } = grantFor(rt.project);
-        if (rev === UNREADABLE)
-            throw new RuntimeError("LINKS_UNAVAILABLE", unreadable(why));
-        if (link?.bring === "no")
-            throw new RuntimeError("NOT_ALLOWED", `The person linked this folder (${link.path}) without letting agents bring Codex in. Tell the person; they can change it with /meshkore:link.`);
-        try {
-            return await bringCodex(rt, o);
-        }
-        catch (e) {
-            if (!(e instanceof RuntimeError) || e.code !== "AGENT_GONE")
-                throw e;
-        }
-    }
-    return bringCodex(rt, { ...o, grant: await bringGrant(rt, o.cluster) });
-}
+/** Only open a native desktop conversation. */
+export const bringIn = bringVisible;

@@ -12,12 +12,8 @@ const home = isolate();
 const { Runtime } = await import("../../src/local/runtime/runtime.js");
 const { Store } = await import("../../src/local/store/db.js");
 const { FakeRelay } = await import("./fakes/relay.js");
-const { FakeAppServer } = await import("./fakes/app-server.js");
 const { CodexQueueWaker, parseThreadId, threadFromMeta, queueNotice, resolveCodexBin } = await import("../../src/local/adapters/codex-queue.js");
-const { AppServerClient, CodexWaker, appServerSocket } = await import("../../src/local/adapters/codex.js");
-const { ControlServer } = await import("../../src/local/runtime/control.js");
-const { controlSocketFor } = await import("../../src/local/runtime/runtime.js");
-const { attachControl, runLocalTool } = await import("../../src/local/mcp/server.js");
+const { runLocalTool } = await import("../../src/local/mcp/server.js");
 const { instructions } = await import("../../src/local/mcp/awareness.js");
 type RT = InstanceType<typeof Runtime>;
 type Q = InstanceType<typeof CodexQueueWaker>;
@@ -341,44 +337,6 @@ test("stdio server for Codex: the thread id is taken from the tool call's _meta,
   assert.equal(inbox.data.messages[0].trust, "delegate");
   await sleep(1500);
   assert.equal(runs(log).length, 1);
-});
-
-test("with the launcher the app-server waker wins: the stdio server proxies and never runs codex queue", async () => {
-  const log = logFile();
-  const project = dir("launch");
-  const peer = rt({ project: dir("api"), kind: "claude-code" });
-  const { invite, cluster } = await peer.createCluster("team", "claude-api");
-  // The launcher's side, as `meshkore codex` builds it: runtime, control socket, app-server waker.
-  const launcher = new Runtime({ project, kind: "codex", relay: base, ...FAST });
-  cleanup.push(() => launcher.stop());
-  const ctl = new ControlServer(controlSocketFor(launcher.instance));
-  attachControl(launcher, ctl);
-  await ctl.listen();
-  cleanup.push(() => ctl.close());
-  launcher.start(ctl.path, "launcher");
-  launcher.join(invite, "codex-web");
-  await until(() => peer.peersOf().some((p) => p.secure) && launcher.peersOf().some((p) => p.secure), 4000, "discovery");
-  const sock = appServerSocket(project);
-  const fake = new FakeAppServer(sock);
-  await fake.listen();
-  cleanup.push(() => fake.close());
-  const client = await AppServerClient.connect(sock);
-  cleanup.push(() => client.close());
-  const w = new CodexWaker(launcher, client, { cwd: project, cluster, agent: "codex-web" });
-  await w.open();
-  launcher.waker = w;
-
-  const h = new Host(project, { MESHKORE_LAUNCHER: launcher.instance });
-  await h.rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "codex-mcp-client", version: "0.154.0" } });
-  const st = await h.tool("status", { action: "set", status: "ready", thread: THREAD }, { threadId: THREAD });
-  assert.equal(st.data.wake, "launcher (codex app-server)");
-  assert.equal(launcher.sessionId, w.threadId, "the launcher's own thread stays bound");
-  assert.equal((await h.tool("status", { action: "get" }, { threadId: THREAD })).data.wake, "launcher (codex app-server)");
-  peer.send({ to: "codex-web", text: "ping" });
-  await until(() => fake.calls.some((c) => c.method === "turn/start"), 4000, "turn/start");
-  await sleep(500);
-  assert.equal(runs(log).length, 0);
-  assert.equal(fake.calls.filter((c) => c.method === "turn/start").length, 1);
 });
 
 test("busy Codex reads two requests before the queued notice runs, no second response", async () => {
