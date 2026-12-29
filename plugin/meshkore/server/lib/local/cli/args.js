@@ -4,8 +4,6 @@ export class ArgError extends Error {
 const COMMON = { bool: ["direct", "local", "help", "version", "invite"], value: ["relay"], words: 0 };
 export const COMMANDS = {
     serve: { bool: ["channel"], words: 1 },
-    codex: { bool: ["headless", "invite-stdin"], value: ["project", "codex-bin", "model", "tool-approval", "create", "name", "approval-policy", "sandbox"], words: 1 },
-    "managed-codex": { value: ["generation", "project", "cluster", "transport", "team", "codex-bin", "model", "idle-ms", "check-ms", "stop-ms", "mcp-ready-ms", "folder-id"], words: 1 },
     connect: { bool: ["invite-stdin", "global-mcp"], value: ["project", "create", "name"], words: 2 },
     disconnect: { bool: ["leave"], value: ["project"], words: 2 },
     link: { bool: ["no-auto-join"], value: ["codex", "max-agents", "project"], words: 2 },
@@ -14,7 +12,6 @@ export const COMMANDS = {
     doctor: { words: 1 },
     trust: { value: ["project"], words: 4 },
     config: { words: 4 },
-    context: { value: ["project", "kind"], words: 1 },
     version: { words: 1 },
     help: { words: 1 },
 };

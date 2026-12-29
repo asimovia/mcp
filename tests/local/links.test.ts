@@ -11,14 +11,11 @@ const home = isolate();
 
 const { Runtime } = await import("../../src/local/runtime/runtime.js");
 const { runLocalTool } = await import("../../src/local/mcp/server.js");
-// The windowless worker is off in every shipped path; these tests exercise it directly.
-(await import("../../src/local/mcp/linking.js")).windowless.allowed = true;
 const { instructions } = await import("../../src/local/mcp/awareness.js");
 const { linkFolder, unlinkFolder, linkFor, linkOn, grantFor, readLinks, isInside, under, linksDecided, canonicalDir, linkLimits, setMaxAgents, declineLinks, LinkStoreError } = await import("../../src/local/runtime/links.js");
 const { resolveCodexBin } = await import("../../src/local/adapters/codex-queue.js");
 const { parseArgs, ArgError } = await import("../../src/local/cli/args.js");
 const { dialogCommand, setDialogHook, trustedHelper } = await import("../../src/local/cli/dialog.js");
-const { setBringCommand } = await import("../../src/local/adapters/codex-bring.js");
 const { projectTeam } = await import("../../src/local/mcp/linking.js");
 type RT = InstanceType<typeof Runtime>;
 
@@ -252,19 +249,27 @@ test("inside a linked folder a session needs no join step: its first send, statu
   assert.equal([...b.members.keys()][0], cluster, "the same team, joined by itself");
   assert.equal(sent.data.error.code, "UNKNOWN_PEER", sent.text);
   assert.match(sent.data.error.message, /Codex on this computer, bring it in with the cluster tool \(action bring, client codex\)/);
-  // bring: placed first, then Codex is looked for (none here: a plain refusal, nothing started).
+  // Hidden requests cannot join a team. Visible requests do the normal placement.
   process.env.MESHKORE_CODEX_BIN = join(home, "no-such-codex");
-  setBringCommand([process.execPath, "-e", "process.exit(0)"]);
   setDialogHook(async () => "ok");
   const br = await tool(c, "cluster", { action: "bring", client: "codex", headless: true });
   setDialogHook(null);
-  assert.equal(br.data.error.code, "NO_CODEX");
+  assert.equal(br.data.error.code, "NO_WINDOWLESS");
+  assert.equal(c.members.size, 0);
+  const { setInstalledApp } = await import("../../src/local/adapters/codex-app.js");
+  setInstalledApp(null);
+  try {
+    const visible = await tool(c, "cluster", { action: "bring", client: "codex" });
+    assert.equal(visible.data.error.code, "NO_CODEX_APP");
+  } finally {
+    setInstalledApp(undefined);
+  }
   assert.equal([...c.members.keys()][0], cluster);
 
   // Outside the linked folder nothing joins by itself.
   assert.equal((await tool(outside, "cluster", { action: "status" })).data.clusters.length, 0);
   assert.equal((await tool(outside, "send", { action: "direct", to: "codex", text: "hello" })).data.error.code, "NO_CLUSTER");
-  assert.equal((await tool(outside, "cluster", { action: "bring", client: "codex", headless: true })).data.error.code, "NO_CLUSTER");
+  assert.equal((await tool(outside, "cluster", { action: "bring", client: "codex", headless: true })).data.error.code, "NO_WINDOWLESS");
   assert.equal(outside.members.size, 0);
 
   // Two projects with the same folder name never share a team.
@@ -288,22 +293,19 @@ test("inside a linked folder a session needs no join step: its first send, statu
   reset();
 });
 
-test("linked with \"ask each time\": bringing Codex in is confirmed by the person, and a refusal starts nothing", async () => {
+test("linked with \"ask each time\": hidden workers are rejected before any dialog", async () => {
   const project = mk("ask", "tool");
   linkFolder(project, "ask");
   const a = session(project);
   process.env.MESHKORE_CODEX_BIN = join(home, "no-such-codex");
-  // No dialog can be shown: not confirmed.
+  // Rejected before a dialog.
   const none = await tool(a, "cluster", { action: "bring", client: "codex", headless: true });
-  assert.equal(none.data.error.code, "NOT_CONFIRMED", none.text);
-  assert.match(none.data.error.message, /Nothing was started\. Tell the person; do not start Codex another way\./);
-  // Confirmed: it goes on to look for Codex.
+  assert.equal(none.data.error.code, "NO_WINDOWLESS", none.text);
+  // Even an affirmative dialog handler cannot enable the removed worker.
   const d = answers("ok");
   const yes = await tool(a, "cluster", { action: "bring", client: "codex", headless: true });
-  assert.equal(d.asked.length, 1);
-  assert.equal(d.asked[0]!.kind, "confirm");
-  assert.ok(d.asked[0]!.text.includes(project));
-  assert.equal(yes.data.error.code, "NO_CODEX");
+  assert.equal(d.asked.length, 0);
+  assert.equal(yes.data.error.code, "NO_WINDOWLESS");
   setDialogHook(null);
   reset();
 });
@@ -560,7 +562,7 @@ test("review 2 · N1 · a setting that cannot be read is not an empty one: nothi
     // Nothing is authorized on it: not the "edit" it may have held, not even a start the person would confirm.
     assert.deepEqual({ link: grantFor(keep).link, rev: grantFor(keep).rev }, { link: null, rev: "unreadable" });
     const d = answers("ok", "Link this folder", "Advise and edit files", "Remove the link");
-    const bring = await tool(a, "cluster", { action: "bring", client: "codex", headless: true });
+    const bring = await tool(a, "cluster", { action: "bring", client: "codex" });
     assert.equal(bring.data.error.code, "LINKS_UNAVAILABLE", bring.text);
     assert.equal((await tool(a, "cluster", { action: "link", folder: other })).data.error.code, "LINKS_UNAVAILABLE");
     assert.equal((await tool(a, "cluster", { action: "unlink", folder: keep })).data.error.code, "LINKS_UNAVAILABLE");
@@ -625,13 +627,11 @@ test("review 2 · N2 + N3 · the grants lock is never taken from a live holder, 
     const inside = session(folder);
     assert.equal((await tool(inside, "cluster", { action: "status" })).data.this_project.linked_by, folder);
     assert.ok(Date.now() - t1 < 1500, `informational lookups do not wait on the lock (${Date.now() - t1} ms)`);
-    // Authorizing a start does wait on it, and refuses rather than decide beside it.
-    setBringCommand([process.execPath, "-e", "process.exit(0)"]);
+    // A hidden launch is refused even while the lock is held.
     setDialogHook(async () => "ok");
     const bring = await tool(inside, "cluster", { action: "bring", client: "codex", headless: true });
     setDialogHook(null);
-    assert.equal(bring.data.error.code, "LINKS_BUSY", bring.text);
-    assert.match(bring.data.error.message, /being changed by another process/);
+    assert.equal(bring.data.error.code, "NO_WINDOWLESS", bring.text);
     assert.equal(inside.store.managedRows().length, 0);
 
     // The holder dies without releasing anything: the lock is free at once, with nothing to clean up.
@@ -644,7 +644,6 @@ test("review 2 · N2 + N3 · the grants lock is never taken from a live holder, 
   } finally {
     linkLimits.lockWaitMs = saved;
     holder.kill("SIGKILL");
-    setBringCommand(null);
   }
   reset();
 });

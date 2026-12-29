@@ -16,8 +16,6 @@ const { appOf, hostApp, newThreadLink, openInBackground, setInstalledApp, setLin
 const { JOIN_PROMPT, visibleLimits } = await import("../../src/local/adapters/codex-visible.js");
 const { setCreator, modelId } = await import("../../src/local/adapters/codex-create.js");
 const { runLocalTool } = await import("../../src/local/mcp/server.js");
-// The windowless worker is off in every shipped path; these tests exercise it directly.
-(await import("../../src/local/mcp/linking.js")).windowless.allowed = true;
 const { instructions } = await import("../../src/local/mcp/awareness.js");
 const { canonicalDir, declineLinks, linkFolder, unlinkFolder } = await import("../../src/local/runtime/links.js");
 const { setDialogHook } = await import("../../src/local/cli/dialog.js");
@@ -374,42 +372,12 @@ test("review · 2 · the application is asked once per project whatever the team
 });
 
 test("AC-54 · no tool call starts a Codex with no window", async () => {
-  const { windowless } = await import("../../src/local/mcp/linking.js");
   const { a } = await team("nowin-app", dir("nowin"));
-  windowless.allowed = false;
-  try {
-    const r = await tool(a, { action: "bring", client: "codex", headless: true });
+  for (const flag of ["headless", "background", "terminal"]) {
+    const r = await tool(a, { action: "bring", client: "codex", [flag]: true });
     assert.equal(r.data.error.code, "NO_WINDOWLESS");
     assert.equal(a.store.managedRows().length, 0);
-  } finally {
-    windowless.allowed = true;
   }
-});
-
-test("review · 1 · a Codex with no window is the person's own yes for each start, whatever the linked folder allows", async () => {
-  fresh();
-  const opened = application();
-  const root = dir("allowed");
-  linkFolder(root, "edit");
-  const { a } = await team("allowed-app", root);
-  // The link says agents may bring Codex in by themselves; a windowless start is still asked, and no dialog means no.
-  nobody();
-  const refused = await tool(a, { action: "bring", client: "codex", headless: true });
-  assert.equal(refused.data.error.code, "NOT_CONFIRMED", refused.text);
-  assert.match(refused.data.error.message, /only with the person's yes in a local dialog, for each start.*Nothing was started/s);
-  setDialogHook(null);
-  assert.equal((await tool(a, { action: "bring", client: "codex", headless: true })).data.error.code, "NOT_CONFIRMED", "no dialog on this machine");
-  // Asked, in words that say what it is; the level bounds what it may do.
-  const asked: string[] = [];
-  process.env.MESHKORE_CODEX_BIN = join(home, "no-such-codex");
-  setDialogHook(async (_k, text) => (asked.push(text), "ok"));
-  const went = await tool(a, { action: "bring", client: "codex", headless: true });
-  process.env.MESHKORE_CODEX_BIN = FAKE;
-  assert.equal(went.data.error.code, "NO_CODEX", "past the question, on to looking for Codex");
-  assert.match(asked[0]!, /start a Codex with NO WINDOW.*not shown in the Codex application.*may change files inside this folder, and nowhere else/s);
-  assert.equal(a.store.managedRows().filter((r) => r.state !== "failed").length, 0);
-  assert.equal(opened.length, 0, "and it opens nothing in the application");
-  unlinkFolder(root);
 });
 
 test("bring: a cloud team's invite never goes in a link; a folder linked with \"no\" and a computer without the application open nothing", async () => {
@@ -531,7 +499,7 @@ test("review · 5 · a conversation is opened again only under its binding, and 
     assert.equal(readAppThread(bad || undefined), null, bad);
 });
 
-test("the session is told how Codex is brought in: in its application, visible; windowless only when the person asks", async () => {
+test("the session is told how Codex is brought in: in its application, visible; no terminal fallback", async () => {
   const a = rt({ project: dir("told"), kind: "claude-code", transport: "direct" });
   await a.openTeam("told-team", undefined, "direct", true);
   assert.match(instructions(a), /Codex works in its own application, where the person sees the conversation.*the person presses Enter once.*No agent is ever started without a window the person sees/s);
@@ -543,13 +511,15 @@ test("AC-51 · in a folder linked for it, the conversation is made, named and st
   const { a, project, cluster } = await team("auto");
   linkFolder(project, "advise");
   const made: any[] = [];
-  setCreator(async (app, o) => (made.push({ app, ...o }), { thread: THREAD, model: "gpt-6.3-astra" }));
+  let activated = false;
+  setCreator(async (app, o) => (made.push({ app, ...o }), { thread: THREAD, model: "gpt-6.3-astra", activate: async () => { activated = opened.length === 1; return activated; } }));
   const pending = tool(a, { action: "bring", client: "codex", model: "gpt-6.3-astra" });
   await until(() => opened.length === 1, 4000, "the application is asked to open the conversation");
   assert.equal(opened[0]!.url, `codex://threads/${THREAD}`);
   assert.equal(made.length, 1);
+  assert.ok(activated, "the native conversation opens before the first notice");
   assert.deepEqual([made[0].app, made[0].cwd, made[0].model, made[0].first], [APP, canonicalDir(project), "gpt-6.3-astra", JOIN_PROMPT]);
-  assert.match(made[0].name, /^\[Remote\] [a-z0-9-]+$/);
+  assert.match(made[0].name, /^\[Claude\] [a-z0-9-]+$/);
   // The Codex conversation joins with nothing named; the caller gets its peer, with no step for the person.
   const b = rt({ project, kind: "codex", transport: "direct" });
   const joined = await tool(b, { action: "join" });

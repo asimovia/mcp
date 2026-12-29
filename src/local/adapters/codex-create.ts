@@ -24,6 +24,7 @@ export interface NewConversation {
   first: string;
 }
 export interface Created {
+  activate?: () => Promise<boolean>;
   thread: string;
   model?: string;
 }
@@ -67,7 +68,7 @@ function queue(bin: string, thread: string, text: string): Promise<boolean> {
 }
 
 /**
- * Create the conversation and queue its first message. Null when it could not be made (the caller
+ * Prepare the conversation. The caller activates it after opening the desktop link. Null when it could not be made (the caller
  * falls back to the link the person confirms with Enter). Nothing is opened here.
  */
 export async function createConversation(app: string, o: NewConversation): Promise<Created | null> {
@@ -89,8 +90,8 @@ export async function createConversation(app: string, o: NewConversation): Promi
     await within(client.request("thread/name/set", { threadId: thread, name: o.name.slice(0, 120) }), 10_000).catch(() => undefined);
     server.stdin?.end();
     server.kill();
-    if (!(await queue(bin, thread, o.first))) return null;
-    return { thread, ...(typeof r.model === "string" ? { model: r.model } : {}) };
+    // Queue only after the desktop has opened the conversation.
+    return { thread, activate: () => queue(bin, thread, o.first), ...(typeof r.model === "string" ? { model: r.model } : {}) };
   } catch {
     return null;
   } finally {

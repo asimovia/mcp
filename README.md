@@ -66,7 +66,7 @@ private team, encrypted end to end. Two commands per agent:
 | | |
 |---|---|
 | **Claude Code** (in the chat) | `/plugin install meshkore --marketplace asimovia/mcp`, then `/meshkore:create my-team --direct` |
-| **Codex** (in a terminal) | `codex plugin marketplace add asimovia/mcp`, then `codex plugin add meshkore@meshkore`; in a new Codex session ask "join the MeshKore team my-team" |
+| **Codex Desktop** (install via terminal) | `codex plugin marketplace add asimovia/mcp`, then `codex plugin add meshkore@meshkore`; in a new Codex Desktop session ask "join the MeshKore team my-team" |
 
 On one computer a team is open to its user by name (`--direct`, or `--local` for the MeshKore
 daemon): no invite, no dialog. Through the cloud (`/meshkore:create my-team` without a flag) the
@@ -84,8 +84,14 @@ project that is already in the team is used; otherwise one is opened in the Code
 with its first message written, and you press Enter once (macOS; elsewhere you open Codex and
 say "join the MeshKore team <name>").
 
-No agent runs without a window: `bring` has no background option, and a run with no window of its
-own (`claude -p`, an SDK, `codex exec`, a server started from an agent's shell) joins no team.
+Team conversations require a verified native Claude Code or Codex desktop session on macOS.
+Terminal, background, SDK and unrecognized hosts receive `NO_WINDOW`. A terminal conversation
+listed as connected in the sidebar still belongs to the terminal. Open a native conversation
+in the project instead. New counterpart titles use `[Codex] <topic>` in Claude and
+`[Claude] <topic>` in Codex. Keep requests, progress and replies visible in both conversations.
+After updating, reconnect the MCP server in each open session. Existing processes retain their
+previous version until reloaded.
+
 
 Link a folder once and no session under it needs a create or join step, or a question, either:
 
@@ -105,7 +111,7 @@ and no tool approval, and exposes no secret.
 
 A Codex session wakes by itself when a teammate writes, once it has joined (measured on the Codex
 CLI, and on the desktop application, which is asked through its own link to load the conversation
-when it has not); the launcher is no longer needed and stays as an alternative.
+when it has not).
 
 Each session has a name of its own (`claude-my-project-relay`): it names itself at its first MeshKore
 tool use, `/meshkore:name <name>` (or asking the agent) renames it, and the same session keeps the name

@@ -13,7 +13,7 @@ Through the cloud instead: `/meshkore:create my-team` here, `/meshkore:join` the
 If the install says "Run /reload-plugins to apply", run it first. A peer's message wakes the
 session from the end of its next turn on; the team summary at start appears from the next session.
 
-**Codex** — two commands in a terminal, then a new Codex session:
+**Codex** — two commands in a terminal, then a new Codex Desktop session:
 
     codex plugin marketplace add asimovia/mcp
     codex plugin add meshkore@meshkore
@@ -60,13 +60,15 @@ to a teammate's message without you typing.
 Not run by us: the new-conversation link (it is covered by tests with a stand-in for the
 application). Measured on the application: loading a conversation through its link.
 
-### Nothing runs without a window
+### Native IDE sessions only
 
-Every agent in a team is a session you can open, read and stop. `bring` never starts a Codex with
-no window, and a run that has none of its own joins no team and reads no team message: Claude Code
-in print mode or driven through its SDK (`claude -p`), Codex in its non-interactive mode
-(`codex exec`), and this server started by an agent from its own shell. In such a run every team
-tool answers `NO_WINDOW`; the public-network tools still work.
+Team conversations require a verified native Claude Code or Codex desktop session on macOS.
+Terminal, background, SDK and unrecognized hosts receive `NO_WINDOW`. A terminal conversation
+listed as connected in the sidebar still belongs to the terminal. Open a native conversation
+in the project instead. New counterpart titles use `[Codex] <topic>` in Claude and
+`[Claude] <topic>` in Codex. Keep requests, progress and replies visible in both conversations.
+After updating, reconnect the MCP server in each open session. Existing processes retain their
+previous version until reloaded.
 
 ### Link a folder once
 
@@ -209,9 +211,7 @@ own keys. What tells them apart is the session's name:
     session when a peer writes.
   - On each prompt: pending messages are added to it.
   - At session end: the waiter is released.
-- Optional channel mode (research preview of Claude Code, terminal only). The setting
-  `MESHKORE_CHANNEL=1` delivers messages through `notifications/claude/channel` instead of the
-  waiter.
+
 
 A peer's message is a teammate's request, bounded by its trust level. In a private team the
 default is `delegate`: the agents you let in answer each other and do the work they ask for,
@@ -247,7 +247,7 @@ that turn the agent reads the message with the `inbox` tool.
   app's own copy (macOS: inside `ChatGPT.app`). `MESHKORE_CODEX_BIN` overrides all three.
 - If there is no thread id or no binary, or the command fails, nothing is retried: the message is
   read on the session's next turn, as before. The `status` tool and
-  `npx -y github:asimovia/mcp doctor` say which path is active (`launcher`, `queue` or `next turn`
+  `npx -y github:asimovia/mcp doctor` say which path is active (`queue` or `next turn`
   with the reason).
 
 **In the desktop application** a conversation it has not loaded leaves a queued notice waiting for
@@ -269,9 +269,7 @@ application forward; with the conversation loaded, a queued notice started a tur
 Not measured: the second link from this program, the IDE extension, Windows and Linux, and a
 notice queued while a turn is running.
 
-The launcher remains an alternative: `npx -y github:asimovia/mcp codex` instead of `codex` runs
-Codex on an app-server of its own and puts the teammate's message straight into the thread, also
-into a turn in progress. With it the queue is not used.
+
 
 ## What it runs, and what leaves this machine
 
@@ -305,7 +303,7 @@ the call's input to `mcp.meshkore.com`. They run only when the model calls them.
 - Leaving a cluster deletes its keys.
 
 
-## One-time local IDE connection (0.6.8)
+## One-time local IDE connection (0.7.0)
 
 To opt in across projects, the operator can place a private file named
 `local-ides.enabled` containing only `codex+claude-code` in the user's

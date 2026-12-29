@@ -7,21 +7,14 @@ import { log, redact } from "../log.js";
 import { serveStdio } from "../mcp/server.js";
 import { handOver } from "./newest.js";
 import { hookMain } from "../adapters/hook-cli.js";
-import { launchCodex } from "./launch-codex.js";
-import { managedCodex } from "./managed-codex.js";
 import { configCmd, connect, disconnect, doctor, link, status, trust, unlink } from "./onboarding.js";
 import { parseArgs, type Args } from "./args.js";
 import { SERVER_VERSION } from "../../config.js";
-import { instructions } from "../mcp/awareness.js";
-import { Runtime } from "../runtime/runtime.js";
 
 const HELP = `meshkore ${SERVER_VERSION} — MeshKore collaboration for coding agents
 
   meshkore                          MCP server over stdio (what a client starts)
   meshkore serve [--channel]        same; --channel declares the Claude Code channel (optional mode)
-  meshkore codex [--project D] [--invite-stdin | --create N] [--name H] [--model M]
-                                    [--approval-policy P] [--sandbox S]   (passed to a new thread; default: your Codex config)
-                                    Codex on an app-server of ours (an alternative: a normal Codex session is woken through codex queue)
   meshkore connect <claude|codex> (--invite-stdin | --create N) [--name H] [--project D] [--global-mcp]
   meshkore disconnect <claude|codex> [--project D] [--leave]
   meshkore link [<folder>] [--codex ask|advise|edit|no] [--no-auto-join] [--max-agents N]
@@ -29,13 +22,12 @@ const HELP = `meshkore ${SERVER_VERSION} — MeshKore collaboration for coding a
                                     no join step; --codex: whether agents there may bring Codex in (default: ask each time)
   meshkore unlink [<folder>]
   meshkore status | doctor
-  meshkore context [--project D] [--kind K]
   meshkore trust [<cluster> <peer|*> <observe|receive|communicate|collaborate|delegate|default>] [--project D]
                                     (no arguments: which source decides — the project's peers row or local settings)
   meshkore config [get | set relay <url> | unset relay]   (settings for clients started without a shell)
   meshkore hook <wait|context|prompt|end>   (run by the Claude Code plugin's hooks)
 
-  Where clusters made from here live (serve, codex, connect):
+  Where clusters made from here live (serve, connect):
     (default)   mode 1 · our relay, end-to-end encrypted        [--relay URL: another relay, e.g. a local test one]
     --local     mode 2 · this machine's MeshKore daemon          (MESHKORE_DAEMON overrides its address)
     --direct    mode 3 · this machine only, no network: the first MeshKore process serves the others
@@ -77,11 +69,6 @@ async function main(argv: string[]): Promise<number> {
         log("warn", "hook failed", { err: e.message });
         return 0;
       });
-    case "codex":
-      return launchCodex(a);
-    case "managed-codex":
-      // Started by a session (cluster action bring), never by hand.
-      return managedCodex(a);
     case "connect":
       return connect(a);
     case "disconnect":
@@ -98,14 +85,6 @@ async function main(argv: string[]): Promise<number> {
       return trust(a);
     case "config":
       return configCmd(a);
-    case "context": {
-      const rt = new Runtime({ project: typeof a.flags.project === "string" ? a.flags.project : undefined, kind: typeof a.flags.kind === "string" ? a.flags.kind : undefined });
-      rt.start();
-      await rt.settle(4000);
-      process.stdout.write(instructions(rt) + "\n");
-      rt.stop();
-      return 0;
-    }
     case "version":
     case "--version":
       process.stdout.write(SERVER_VERSION + "\n");
