@@ -841,6 +841,8 @@ test("review 2 · 8 · a stopping registration is never taken over by age: only 
     await rejectsWith(bringCodex(a, { grant: once(a) }), "STILL_STOPPING");
     process.kill(stubborn, "SIGKILL");
     await gone(stubborn, "ended");
+    // Only the stubborn fake should run with the short startup and stop deadlines.
+    Object.assign(bringLimits, saved);
     const ok = await bringCodex(a, { grant: once(a) });
     assert.equal(ok.started, true);
     assert.equal((await tool(a, { action: "dismiss" })).isError, false);

@@ -210,9 +210,14 @@ export class FakeRelay {
     return [...(this.clusters.get(cluster)?.socks ?? [])].map((s) => s.agent);
   }
 
-  /** Connect a scripted plain-text member (no meta) for legacy tests. */
   async stop(): Promise<void> {
-    this.dropAll();
+    // All clients are leaving together. Detach first so close callbacks cannot
+    // broadcast offline frames to sockets that are already shutting down.
+    for (const { socks } of this.clusters.values()) {
+      const closing = [...socks];
+      socks.clear();
+      for (const s of closing) s.ws.terminate();
+    }
     const done = new Promise<void>((r) => this.server.close(() => r()));
     this.server.closeAllConnections();
     await done;

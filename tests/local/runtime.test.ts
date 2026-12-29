@@ -1,4 +1,4 @@
-import { test, after } from "node:test";
+import { test, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { basename, join } from "node:path";
 import { mkdirSync } from "node:fs";
@@ -13,11 +13,15 @@ const { parseInvite } = await import("../../src/local/protocol/invite.js");
 type RT = InstanceType<typeof Runtime>;
 type Batch = { text: string; items: { id: string; thread: string; peer: string }[] };
 
-const relay = new FakeRelay();
-const base = await relay.start();
+let relay: InstanceType<typeof FakeRelay>;
+let base: string;
+beforeEach(async () => {
+  relay = new FakeRelay();
+  base = await relay.start();
+});
 const live: RT[] = [];
-after(async () => {
-  for (const r of live) r.stop();
+afterEach(async () => {
+  for (const r of live.splice(0)) r.stop();
   await relay.stop();
 });
 
